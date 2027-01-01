@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NetScoop 网兜</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="logo" aria-hidden="true">◈</span>
+          <span class="brand-name">NetScoop</span>
+          <span class="brand-cn">网兜</span>
+          <span id="version" class="version"></span>
+        </div>
+        <div id="status-bar" class="status-bar"></div>
+      </header>
+
+      <section class="ingest">
+        <textarea
+          id="url-input"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="粘贴媒体页面链接、直链或 m3u8 链接（每行一个，也可直接粘贴整段文本）&#10;支持批量：自动识别、去重，不弹确认框；单批最多 20 个链接"
+        ></textarea>
+        <div class="ingest-actions">
+          <button id="btn-add" class="btn primary" data-action="ingest">添加链接</button>
+          <button class="btn" data-action="paste-ingest">读取剪贴板并添加</button>
+          <span class="hint">不强制登录；公开内容直接处理。遇到多候选时在任务里选择，不会要求先登录。</span>
+        </div>
+        <div id="ingest-msg" class="inline-msg"></div>
+      </section>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-action="tab" data-tab="jobs" role="tab">任务 <span id="tab-jobs-count" class="count"></span></button>
+        <button class="tab" data-action="tab" data-tab="history" role="tab">历史 <span id="tab-history-count" class="count"></span></button>
+        <button class="tab" data-action="tab" data-tab="settings" role="tab">设置</button>
+        <button class="tab" data-action="tab" data-tab="logs" role="tab">日志 / 诊断</button>
+      </nav>
+
+      <main>
+        <section id="panel-jobs" class="panel"></section>
+        <section id="panel-history" class="panel hidden"></section>
+        <section id="panel-settings" class="panel hidden"></section>
+        <section id="panel-logs" class="panel hidden"></section>
+      </main>
+    </div>
+    <div id="toast" class="toast hidden" role="status"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,38 @@
+appId: com.netscoop.app
+productName: NetScoop
+copyright: Copyright © 2027 NetScoop
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - package.json
+asar: true
+compression: normal
+npmRebuild: false
+artifactName: NetScoop.${ext}
+electronLanguages:
+  - zh-CN
+  - en-US
+extraResources:
+  - from: vendor/bin
+    to: bin
+    filter:
+      - '**/*'
+  - from: vendor/tools
+    to: bin
+    filter:
+      - 'ClipWatch.exe'
+  - from: build/icon.ico
+    to: icon.ico
+win:
+  target:
+    - target: portable
+      arch:
+        - x64
+  icon: build/icon.ico
+  requestedExecutionLevel: asInvoker
+portable:
+  artifactName: NetScoop.exe
+  unpackDirName: NetScoop
+  requestExecutionLevel: user

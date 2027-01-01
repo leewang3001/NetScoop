@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "note": "Pinned third-party binaries embedded into the portable exe. Verified by SHA256; see docs/DEPENDENCIES.md and THIRD-PARTY-NOTICES.md.",
+  "ytdlp": {
+    "version": "2026.12.12",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+    "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+    "license": "Unlicense",
+    "source": "https://github.com/yt-dlp/yt-dlp"
+  },
+  "ffmpeg": {
+    "version": "n8.1.4-54-gc9f829d653",
+    "buildTag": "autobuild-2026-12-31-12-43",
+    "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-12-31-12-43/ffmpeg-n8.1.4-54-gc9f829d653-win64-lgpl-8.1.zip",
+    "sha256": "9b5ca5410a48a9c43db0eb87b39caf9256651d088aa63cb5fa4fc2dfa91391a2",
+    "members": ["ffmpeg.exe", "ffprobe.exe", "LICENSE.txt"],
+    "license": "LGPL-3.0-or-later (BtbN win64-lgpl static build; no GPL components enabled)",
+    "source": "https://github.com/BtbN/FFmpeg-Builds",
+    "notes": "Used only for -c copy remux/merge and ffprobe validation in v0.1; no transcoding, no GPU/NVENC."
+  }
+}
