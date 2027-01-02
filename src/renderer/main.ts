@@ -15,6 +15,7 @@ import type {
 import { QUALITY_PRESET_LABELS } from '../core/types';
 import { candidateSourceLabel, variantLabel } from '../core/candidates';
 import { DEFAULT_SCOOP_HOTKEY, hotkeyDisplayLabel } from '../core/hotkey';
+import { getMediaVisibility } from '../shared/media-visibility';
 
 declare global {
   interface Window {
@@ -255,19 +256,20 @@ function renderJob(job: Job): string {
   const showCandidates = job.candidates.length > 0 && ['needs_choice', 'ready', 'needs_login', 'needs_playback', 'failed'].includes(state);
   if (showCandidates) {
     const heading = job.needsChoiceReason || '候选媒体与格式（点击某个格式即可选择）';
-    const showAllMedia = snapshot?.settings.showAllMedia === true;
-    const visible = showAllMedia ? job.candidates : job.candidates.filter((c) => c.main !== false);
-    const hiddenCount = job.candidates.length - visible.length;
+    const visibility = getMediaVisibility(job.candidates, snapshot?.settings.showAllMedia === true);
+    const { visible, filteredCount, showFilterRow, filterNote, toggleLabel, emptyMainNote } = visibility;
     parts.push(`<div class="candidates"><div class="candidates-title">${esc(heading)}</div>`);
-    if (hiddenCount > 0) {
+    // The toggle row stays rendered while expanded (showAllMedia=true) so the user can always
+    // return to the main-only view; the pure view-model is unit-tested in media-visibility.test.ts.
+    if (showFilterRow) {
+      const analysisNote =
+        job.filteredCount != null && job.filteredCount > filteredCount ? `；本次分析共过滤 ${job.filteredCount} 个` : '';
       parts.push(
-        `<div class="cand-filter-row"><span class="cand-note">已过滤 ${hiddenCount} 个疑似广告/推荐/无关媒体（主视频识别${job.filteredCount != null ? `，本次共过滤 ${job.filteredCount} 个` : ''}）。</span><button class="btn small" data-action="toggle-show-all">${showAllMedia ? '仅显示主媒体' : `显示全部媒体（含 ${hiddenCount} 个被过滤项）`}</button></div>`,
+        `<div class="cand-filter-row"><span class="cand-note">${esc(`${filterNote}${analysisNote}`)}</span><button class="btn small" data-action="toggle-show-all">${esc(toggleLabel)}</button></div>`,
       );
     }
-    if (visible.length === 0) {
-      parts.push(
-        '<div class="cand-note">未找到高置信度的主媒体（其余候选均被判定为广告/推荐/无关音频），因此不会自动下载。请点击上方“显示全部媒体”查看并手动选择需要的候选。</div>',
-      );
+    if (emptyMainNote) {
+      parts.push(`<div class="cand-note">${esc(emptyMainNote)}</div>`);
     }
     for (const c of visible) parts.push(renderCandidate(job, c));
     parts.push('</div>');

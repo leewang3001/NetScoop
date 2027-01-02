@@ -114,6 +114,12 @@ beforeAll(async () => {
     // HLS codec strings when splitting separate audio renditions (EXT-X-MEDIA) from video.
     '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=320x180,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aud"\nvideo.m3u8\n',
   );
+  // Master playlist with explicit 1080p and 720p RESOLUTION variants (both reference the same
+  // media playlist; the point is preset height-cap selection on real parsed heights).
+  writeFileSync(
+    join(hlsDir, 'master-cap.m3u8'),
+    '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aud"\nvideo.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",AUDIO="aud"\nvideo.m3u8\n',
+  );
 
   server = createServer((req, res) => {
     const p = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
@@ -208,7 +214,7 @@ beforeAll(async () => {
     }
     if (p.startsWith('/hls/')) {
       const f = p.slice('/hls/'.length);
-      if (/^(master|video|audio)\.m3u8$/.test(f)) {
+      if (/^(master|master-cap|video|audio)\.m3u8$/.test(f)) {
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
         res.end(readFileSync(join(fixtureRoot, 'hls', f)));
         return;
@@ -368,6 +374,10 @@ describe.skipIf(!toolsAvailable)('offline e2e: service pipeline with real ffmpeg
     let after = jobOf(h.svc, jobId);
     expect(after.state).toBe('ready');
     expect(after.outputPath).toBeUndefined();
+    // The task card notice must match the IPC result when auto-download is off.
+    expect(after.notice).toBe(chosen.message);
+    expect(after.notice).toContain('自动下载已关闭');
+    expect(after.notice).toContain('开始下载');
     const started = await h.svc.startJob(jobId);
     expect(started.ok).toBe(true);
     await h.svc.waitForIdle(30_000);
@@ -944,6 +954,90 @@ describe.skipIf(!toolsAvailable)('offline e2e: service pipeline with real ffmpeg
     expect(fallback.ext).toBe('webm');
     expect(noMp4Job.notice ?? '').toContain('没有可用的 MP4 变体');
     expect(noMp4Job.notice ?? '').toContain('回退');
+    await h.svc.shutdown();
+    rmSync(h.root, { recursive: true, force: true });
+  }, 120_000);
+
+  it('HLS height caps end-to-end: 720p/1080p presets select the matching RESOLUTION variant (MP4 container)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'netscoop-svc-'));
+    const missingYtdlp = join(root, 'no-such-yt-dlp.exe');
+    const h = makeHarness(join(root, 'data'), join(root, 'out'), null, { ytdlpPath: missingYtdlp });
+    await h.svc.init();
+    await h.svc.updateSettings({ autoDownload: false, qualityPreset: '720p' });
+    const i720 = await h.svc.ingestUrls(`${base}/hls/master-cap.m3u8?case=720`, 'manual');
+    await h.svc.waitForIdle(30_000);
+    const j720 = jobOf(h.svc, i720.jobIds[0]);
+    expect(j720.error).toBeUndefined();
+    expect(j720.state).toBe('ready');
+    const c720 = j720.candidates[0];
+    expect(c720.engine).toBe('hls');
+    // Real heights parsed from RESOLUTION=1920x1080 / 1280x720.
+    expect(c720.variants.map((v) => v.height).sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([720, 1080]);
+    const v720 = c720.variants.find((v) => v.id === j720.selectedVariantId)!;
+    expect(v720.height).toBe(720);
+    expect(v720.container).toBe('mp4');
+    expect(j720.notice ?? '').not.toContain('没有可用的 MP4 变体');
+
+    await h.svc.updateSettings({ qualityPreset: '1080p' });
+    const i1080 = await h.svc.ingestUrls(`${base}/hls/master-cap.m3u8?case=1080`, 'manual');
+    await h.svc.waitForIdle(30_000);
+    const j1080 = jobOf(h.svc, i1080.jobIds[0]);
+    expect(j1080.state).toBe('ready');
+    const v1080 = j1080.candidates[0].variants.find((v) => v.id === j1080.selectedVariantId)!;
+    expect(v1080.height).toBe(1080);
+    expect(v1080.container).toBe('mp4');
+    await h.svc.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }, 120_000);
+
+  it('serializes concurrent scoopPending calls (one batch, no duplicate jobs) and never drops concurrent addPendingUrls', async () => {
+    const h = await newHarness();
+    await h.svc.updateSettings({ autoDownload: false, embedBrowserFallback: false });
+    const added = await h.svc.addPendingUrls(
+      [`${base}/a.mp4?concurrent=1`, `${base}/a.mp4?concurrent=2`].join('\n'),
+      'batch',
+    );
+    expect(added.ok).toBe(true);
+    expect(added.accepted).toBe(2);
+
+    // Two triggers at once share the in-flight promise: one batch of jobs, same jobIds.
+    const [r1, r2] = await Promise.all([h.svc.scoopPending(), h.svc.scoopPending()]);
+    expect(r1.ok).toBe(true);
+    expect(r1.submitted).toBe(2);
+    expect(r2.submitted).toBe(2);
+    expect(r2.jobIds).toEqual(r1.jobIds);
+    const afterScoop = h.svc.getSnapshot();
+    const scoopJobs = afterScoop.jobs.filter((j) => j.source === 'scoop');
+    expect(scoopJobs).toHaveLength(2);
+    expect(new Set(scoopJobs.map((j) => j.normalizedUrl)).size).toBe(2);
+    expect(afterScoop.pendingCount).toBe(0);
+    await h.svc.waitForIdle(30_000);
+
+    // Concurrent addPendingUrls calls both land in the list (no lost update).
+    const [a, b] = await Promise.all([
+      h.svc.addPendingUrls(`${base}/a.mp4?parallel=1`, 'clipboard'),
+      h.svc.addPendingUrls(`${base}/a.mp4?parallel=2`, 'clipboard'),
+    ]);
+    expect(a.accepted).toBe(1);
+    expect(b.accepted).toBe(1);
+    expect(h.svc.getSnapshot().pendingCount).toBe(2);
+
+    // A URL added while a scoop is awaiting validation must survive (never overwritten by the
+    // pre-batch snapshot): the batch is consumed atomically up front, the new item stays pending.
+    const scoopInFlight = h.svc.scoopPending();
+    const lateAdd = await h.svc.addPendingUrls(`${base}/a.mp4?late=1`, 'clipboard');
+    expect(lateAdd.accepted).toBe(1);
+    const scoopResult = await scoopInFlight;
+    expect(scoopResult.ok).toBe(true);
+    expect(scoopResult.submitted).toBe(2);
+    const finalSnap = h.svc.getSnapshot();
+    expect(finalSnap.pendingCount).toBe(1);
+    expect(finalSnap.pending[0].url).toContain('late=1');
+    expect(scoopResult.jobIds).toHaveLength(2);
+    const allScoopJobs = finalSnap.jobs.filter((j) => j.source === 'scoop');
+    expect(allScoopJobs).toHaveLength(4);
+    expect(new Set(allScoopJobs.map((j) => j.normalizedUrl)).size).toBe(4);
+    await h.svc.waitForIdle(30_000);
     await h.svc.shutdown();
     rmSync(h.root, { recursive: true, force: true });
   }, 120_000);

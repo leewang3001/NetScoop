@@ -110,11 +110,11 @@
 
 | 命令 | 结果 | 日志 |
 |---|---|---|
-| `pnpm --dir NetScoop install` | exit 0（约 0.8s；仅 pnpm 的 `Ignored build scripts: electron-winstaller` 提示） | `verify/m02054-install.log` |
-| `pnpm --dir NetScoop run typecheck` | exit 0 | `verify/m02054-typecheck.log` |
-| `pnpm --dir NetScoop test` | exit 0 —— **22 个测试文件（21 通过 + 1 联网跳过），198 项中 197 通过 + 1 跳过**，约 36.5s | `verify/m02054-test.log` |
-| `pnpm --dir NetScoop run build` | exit 0（typecheck OK / renderer OK / main+preload OK，4.2s） | `verify/m02054-build.log` |
-| `pnpm --dir NetScoop run package` | 见 §8.4 | `verify/m02054-package.log` |
+| `pnpm --dir NetScoop install` | exit 0（`verify/m02054-r2-install.log`；首轮日志 `verify/m02054-install.log`） | `verify/m02054-r2-install.log` |
+| `pnpm --dir NetScoop run typecheck` | exit 0 | `verify/m02054-r2-typecheck.log` |
+| `pnpm --dir NetScoop test` | exit 0 —— **23 个测试文件（22 通过 + 1 联网跳过），207 项中 206 通过 + 1 跳过**，约 32.6s（t5 二轮修复后；首轮 22 文件/198 项 197 通过见 `verify/m02054-test.log`） | `verify/m02054-r2-test.log` |
+| `pnpm --dir NetScoop run build` | exit 0（typecheck OK / renderer OK / main+preload OK，4.8s） | `verify/m02054-r2-build.log` |
+| `pnpm --dir NetScoop run package` | 见 §8.4（首轮）与 §8.6（t5 二轮修复后） | `verify/m02054-r2-package.log` |
 
 ### 8.2 测试覆盖（新增/更新）
 
@@ -152,6 +152,19 @@
 
 - 真实操作系统级全局快捷键触发（有无主窗口焦点、隐藏到托盘、与 XDownload `Ctrl+Alt+D` 同按的实机交互）未在本轮自动化中端到端验证：`globalShortcut.register` 逻辑、设置变更重注册、退出注销、失败提示均为代码审阅 + 类型检查 + 单元测试（`hotkey.test.ts`）覆盖；在打包 exe 中注册成功/失败日志未做人工按键验证。
 - 真实系统剪贴板端到端（ClipWatch.exe → 待扫货列表）未人工验证；逻辑经 `tests/e2e/offline.e2e.test.ts` 以 `addPendingUrls` 服务路径覆盖。
+- `needs_login` 流程（登录墙/验证码后在应用内浏览器登录并重试）与真实站点登录场景未作为本轮新增 e2e 覆盖（仅沿用既有实现与测试，不夸大覆盖）；真实 OS 下扫货快捷键“注册失败”通知（快捷键被其它程序占用）未实测，仅代码审阅与单元/类型检查覆盖。
+- 渲染交互（点击“显示全部媒体/仅显示主媒体”按钮的真实 DOM 点击）未做浏览器自动化：候选可见性与按钮文案由纯函数 `getMediaVisibility` 的单测（`tests/media-visibility.test.ts`）覆盖，renderer 仅做一次内联渲染调用；未用临时 app 探针替代。
 - 主媒体过滤在真实公网站点（含 SPA、加密/签名流、动态注入、同域广告、反爬）上的精度未做实测；阈值为启发式（0.5/0.8），可能误判少数站点，可通过“显示全部媒体”手动选择；已知局限见 `docs/MAIN_MEDIA_FILTERING.md`。
 - `pnpm test` 默认不联网：`tests/real/ytdlp.real.test.ts` 1 项保持跳过。
 - 未改动 XDownload、未创建 GitHub Release、未上传 exe、未提交 `release/`/临时验证文件（`verify/*.log` 在工作区根，非仓库内）。
+
+### 8.6 二轮修复轮（t5，针对 t3 评审发现）
+
+- **扫货串行化（单飞 + 原子消费）**：`NetScoopService.scoopPending()` 改为单飞（`scoopInFlight` Promise；并发第二次调用返回同一 Promise，不重复消费列表/不复活已消费项），实际工作移到 `runScoop()`：先用 `takePendingBatch` 取批并把 `this.pending = remaining` **原子移除并落盘**，再逐项校验/建任务；处理期间并发 `addPendingUrls` 进入 `this.pending`（即 remaining 尾部）；结束时需保留的被拒项（处理中重复、队列满）前置回列表 `this.pending = [...kept, ...this.pending]`，不会用批开始前的快照覆盖并发新增项。`main.ts` 的 `handleScoopHotkey()` 同样单飞（`scoopHotkeyInFlight`，`finally` 复位），快捷键与“立即扫货”按钮同时触发时共享同一 Promise，只产生一批任务与一次通知。
+- **前缀归属统一**：service 消息保留自己的“扫货：已提交 N 个任务…”前缀；`main.ts` 日志直接输出 service 消息（不再拼 `扫货：`，消除 `扫货：扫货：`）；系统通知标题为 `NetScoop 扫货`，正文去掉 service 消息开头的 `扫货：`（如标题“NetScoop 扫货”+正文“已提交 1 个任务”），不重复“扫货”。`selftest` 的日志同样不再重复前缀。
+- **过滤行/按钮在展开态仍渲染 + 纯函数单测**：新增 `src/shared/media-visibility.ts`（`getMediaVisibility(candidates, showAllMedia)` → `visible/filteredCount/hiddenCount/showFilterRow/filterNote/toggleLabel/emptyMainNote`）；`showFilterRow = filteredCount > 0 || showAllMedia`，因此 `showAllMedia=true` 时仍渲染该行与“仅显示主媒体”按钮，可随时切回仅主媒体视图；展开态即使没有被过滤项也保留“仅显示主媒体”按钮。收起态全过滤时 `visible` 为空、不列候选并提示“未找到高置信度的主媒体……请点击上方‘显示全部媒体’查看并手动选择需要的候选”；展开态直接显示带“已过滤（非主媒体）”徽标的候选（无空列表提示）。`renderer/main.ts` 改用该纯函数渲染，`docs/MAIN_MEDIA_FILTERING.md` §1/§5/§7/§8 同步按钮文案与行为。
+- **choose 提示一致性**：`choose()` 在 `autoDownload=false` 时把 `已选择 <格式>；自动下载已关闭，请点击“开始下载”` 同时写入 `job.notice` 与 IPC 返回值；`autoDownload=true` 路径保持原行为（`notice` 置空、开始下载）。`tests/e2e/offline.e2e.test.ts` 的多候选用例新增断言 `after.notice === chosen.message` 且包含“自动下载已关闭/开始下载”。
+- **文档限制补充**（`docs/MAIN_MEDIA_FILTERING.md` §7）：HTML 源无分辨率高度（720p/1080p 上限仅对带高度来源生效，由 HLS `RESOLUTION` 夹具端到端覆盖）；无 MP4 回退到 WebM/MKV 后仍尝试 `-c copy` 重封装为 MP4（失败且无独立音轨时保留校验通过的原始文件并提示“重封装失败…”）；第三方 iframe 承载唯一主媒体时全部被硬过滤 → `needs_choice`、默认界面不显示候选、需展开“显示全部媒体”手动选择（不删除、不自动下载）。
+- **新增/更新测试**：`tests/media-visibility.test.ts`（7 项：默认仅主媒体 + 按钮/文案、展开态仍保留“仅显示主媒体”、无被过滤项时展开态仍保留切回按钮、无过滤行、全过滤收起态提示、全过滤展开态候选可见、旧候选无 `main` 字段兼容）；`tests/e2e/offline.e2e.test.ts` 19→21 项：新增 HLS `master-cap.m3u8`（`RESOLUTION=1920x1080` / `1280x720`）在 720p/1080p 预设下选中对应高度且容器为 MP4；新增并发回归（`Promise.all([scoopPending(), scoopPending()])` 只产生一批任务、无重复 URL、pending 清空；并发 `addPendingUrls` 两项都保留；扫货进行中新增 URL 不被覆盖并留待下次）。
+- **合同命令复验（工作区根，`cmd /c` 取真实退出码，最终代码）**：`pnpm --dir NetScoop install` exit 0（`verify/m02054-r2-install.log`）；`pnpm --dir NetScoop test` exit 0（23 文件：22 通过 + 1 跳过；207 项：206 通过 + 1 跳过；`verify/m02054-r2-test.log`）；`pnpm --dir NetScoop run build` exit 0（`verify/m02054-r2-build.log`，4.6s）；`pnpm --dir NetScoop run package` exit 0（`verify/m02054-r2-package.log`）。此时用户运行中的 NetScoop 已释放文件锁，打包脚本正常写入 `release/NetScoop.exe`（`[package] done: release/NetScoop.exe`）：**205,521,581 字节**，SHA256 `c2706cd61be749f2bd0a6172699c49ca96d082181012d8f8a18e4972d469ac6f`（早先占用期间产出的 `release/NetScoop-next.exe` / `release-build/NetScoop.exe` 为上一轮 3a9f09c 版本，已被本次正确路径产出取代）。
+- **未验证项保持如实**：真实 OS 快捷键按键/焦点/托盘触发、注册失败通知（被其它程序占用）、`needs_login` 流程、真实系统剪贴板端到端、真实网站过滤精度均仍列于 §8.5，未因本轮并发/渲染单测而夸大覆盖；未做 GUI 点击自动化，未创建 GitHub Release/上传 exe。

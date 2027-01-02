@@ -186,6 +186,8 @@ export class NetScoopService extends EventEmitter {
   private loginSites: BrowserLoginState[] = [];
   private pending: PendingItem[] = [];
   private lastScoop: ScoopFeedback | undefined;
+  /** Single-flight guard: concurrent scoop calls share the same in-progress submit. */
+  private scoopInFlight: Promise<ScoopResult> | null = null;
 
   private readonly store: JsonStore;
   private readonly logger: Logger;
@@ -714,8 +716,19 @@ export class NetScoopService extends EventEmitter {
    * the next scoop. Explicit scoop auto-downloads the chosen main candidate even when
    * autoDownload is off; multi-candidate/login states still stop per the state machine.
    * One bad item never blocks the others and this never throws.
+   * Concurrent calls are serialized: a second call while a submit is in flight returns the same
+   * promise (it never re-consumes the list or revives consumed items).
    */
-  async scoopPending(): Promise<ScoopResult> {
+  scoopPending(): Promise<ScoopResult> {
+    if (this.scoopInFlight) return this.scoopInFlight;
+    const run = this.runScoop().finally(() => {
+      if (this.scoopInFlight === run) this.scoopInFlight = null;
+    });
+    this.scoopInFlight = run;
+    return run;
+  }
+
+  private async runScoop(): Promise<ScoopResult> {
     const now = this.now();
     const empty = { submitted: 0, remaining: this.pending.length, jobIds: [] as string[], rejected: [] as Array<{ url: string; reason: string }> };
     if (this.closing) {
@@ -731,6 +744,11 @@ export class NetScoopService extends EventEmitter {
     }
     const limit = Math.max(1, Math.min(20, this.settings.maxBatchUrls || 20));
     const { batch, remaining } = takePendingBatch(this.pending, limit);
+    // Atomically consume the batch up front and persist: items added concurrently while this
+    // scoop awaits URL validation land in this.pending (the remainder) and are never overwritten
+    // by a stale pre-batch snapshot. Rejected items that should stay are prepended at the end.
+    this.pending = remaining;
+    this.persistPending();
     const rejected: Array<{ url: string; reason: string }> = [];
     const jobIds: string[] = [];
     const kept: PendingItem[] = [];
@@ -785,7 +803,9 @@ export class NetScoopService extends EventEmitter {
       jobIds.push(job.id);
       this.enqueueAnalysis(job.id);
     }
-    this.pending = [...kept, ...remaining];
+    // Prepend retryable items ahead of whatever is currently pending (remaining + any URLs added
+    // concurrently during this scoop); never drop concurrent additions.
+    this.pending = [...kept, ...this.pending];
     this.persistPending();
 
     const parts: string[] = [];
@@ -1205,15 +1225,20 @@ export class NetScoopService extends EventEmitter {
     if (candidate.main === false) {
       this.logger.info(`已手动选择被过滤的非主媒体（任务 ${job.id.slice(0, 8)}，${candidate.id}）`);
     }
-    this.applySelection(job, candidate, variant.id, false, undefined);
-    job.state = 'ready';
-    job.error = undefined;
     if (this.settings.autoDownload) {
+      this.applySelection(job, candidate, variant.id, false, undefined);
+      job.state = 'ready';
+      job.error = undefined;
       this.enqueueDownload(jobId);
       return { ok: true, message: `已选择 ${variantLabel(variant)}，开始下载` };
     }
+    // Keep the task card consistent with the IPC result when auto-download is off.
+    const notice = `已选择 ${variantLabel(variant)}；自动下载已关闭，请点击“开始下载”`;
+    this.applySelection(job, candidate, variant.id, false, notice);
+    job.state = 'ready';
+    job.error = undefined;
     this.touch();
-    return { ok: true, message: `已选择 ${variantLabel(variant)}；自动下载已关闭，请点击“开始下载”` };
+    return { ok: true, message: notice };
   }
 
   async startJob(jobId: string): Promise<OperationResult> {

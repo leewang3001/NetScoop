@@ -196,25 +196,43 @@ if (!gotLock) {
   /**
    * Global hotkey / "立即扫货" action: submit up to 20 pending URLs, start analysis + main
    * media filtering + downloads, and ALWAYS give visible feedback (including empty lists).
+   * Single-flight: a second trigger (hotkey + button together) shares the same in-progress
+   * promise and therefore produces one notification/batch, matching the service-side guard.
    */
-  const handleScoopHotkey = async (): Promise<ScoopResult> => {
+  let scoopHotkeyInFlight: Promise<ScoopResult> | null = null;
+  const handleScoopHotkey = (): Promise<ScoopResult> => {
+    if (scoopHotkeyInFlight) return scoopHotkeyInFlight;
     const svc = service;
-    if (!svc) {
-      return { ok: false, message: '服务尚未就绪', submitted: 0, remaining: 0, jobIds: [], rejected: [] };
-    }
-    try {
-      const result = await svc.scoopPending();
-      schedulePush();
-      if (result.ok) log?.info(`扫货：${result.message}`);
-      else log?.warn(`扫货：${result.message}`);
-      showScoopNotification('NetScoop 扫货', result.message);
-      return result;
-    } catch (err) {
-      const message = `扫货失败：${errorMessage(err)}`;
-      log?.error(message);
-      showScoopNotification('NetScoop 扫货', message);
-      return { ok: false, message, submitted: 0, remaining: svc.getSnapshot().pendingCount, jobIds: [], rejected: [] };
-    }
+    const run = (async (): Promise<ScoopResult> => {
+      try {
+        if (!svc) {
+          return { ok: false, message: '服务尚未就绪', submitted: 0, remaining: 0, jobIds: [], rejected: [] };
+        }
+        try {
+          const result = await svc.scoopPending();
+          schedulePush();
+          // Service messages already start with their own context (e.g. “扫货：…”), so log
+          // them as-is to avoid a doubled “扫货：扫货：” prefix; the notification title gives
+          // it a “NetScoop 扫货” heading.
+          if (result.ok) log?.info(result.message);
+          else log?.warn(result.message);
+          // Notification title already says “扫货”; strip a leading “扫货：” from the service
+          // message body so the notification does not repeat the word.
+          const body = result.message.startsWith('扫货：') ? result.message.slice('扫货：'.length) : result.message;
+          showScoopNotification('NetScoop 扫货', body);
+          return result;
+        } catch (err) {
+          const message = `扫货失败：${errorMessage(err)}`;
+          log?.error(message);
+          showScoopNotification('NetScoop 扫货', message);
+          return { ok: false, message, submitted: 0, remaining: svc.getSnapshot().pendingCount, jobIds: [], rejected: [] };
+        }
+      } finally {
+        scoopHotkeyInFlight = null;
+      }
+    })();
+    scoopHotkeyInFlight = run;
+    return run;
   };
 
   const startClipboardIfNeeded = async (): Promise<void> => {
@@ -672,7 +690,7 @@ if (!gotLock) {
           logger.info(`[selftest] 待扫货：${added.message}`);
           if (process.env.NETSCOOP_SELFTEST_SCOOP === '1') {
             const scooped = await handleScoopHotkey();
-            logger.info(`[selftest] 扫货：${scooped.message}`);
+            logger.info(`[selftest] ${scooped.message}`);
             if (process.env.NETSCOOP_SELFTEST_QUIT === '1' && scooped.jobIds.length > 0) {
               const started = Date.now();
               while (Date.now() - started < 180_000) {
