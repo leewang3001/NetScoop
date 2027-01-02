@@ -79,7 +79,7 @@
 ## 5. 自动决策与回退（`candidates.ts` `decide`）
 
 1. 先按 `refineCandidates` 去重/排序（置信度高→可用最高清晰度）。
-2. 任意候选带 DRM → `action: 'drm'`（维持 `E_UNSUPPORTED_DRM`）。
+2. 仅当没有任何可用候选（`usable` 为空）且存在带 DRM 标记的候选 → `action: 'drm'`（维持 `E_UNSUPPORTED_DRM`）；存在可用候选时，带 DRM 的候选不参与自动选择（`mainPool` 只含 `isUsableCandidate` 通过的候选，既有行为）。
 3. 只取 `main !== false` 的可用候选 `mainPool` 参与自动选择；`main === false` 的候选只保留展示（"显示全部媒体"），**绝不参与自动下载**。
 4. `mainPool` 为空但存在可用的被过滤候选 → `needs_choice`（理由见 §4 规则 2）。
 5. `mainPool` 唯一且置信度 ≥ `minAutoConfidence`（默认 0.8）→ 自动选择（再按 §6 的 MP4 优先规则选变体）；否则多候选/低置信度 → `needs_choice`。
