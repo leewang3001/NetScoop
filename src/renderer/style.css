@@ -996,3 +996,73 @@ input[type='checkbox'] {
 ::-webkit-scrollbar-thumb:hover {
   background: #3a4658;
 }
+
+/* Pending scoop list + main-media filter UI */
+.pending-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #24384f;
+  border-radius: 10px;
+  background: #111c2c;
+}
+
+.pending-head {
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pending-head h2 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.pending-head .hint {
+  flex: 1;
+  min-width: 120px;
+  text-align: right;
+}
+
+.pending-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-top: 1px solid #1c2a3c;
+}
+
+.pending-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #c6d8ef;
+  user-select: text;
+}
+
+.hint.warn,
+.field-hint.warn {
+  color: #f0c27a;
+}
+
+.cand-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 4px 0 8px;
+}
+
+.badge.filtered {
+  border-color: #6b5330;
+  background: #2e2412;
+  color: #f0c27a;
+}
+
+.cand.filtered {
+  border-style: dashed;
+  opacity: 0.92;
+}

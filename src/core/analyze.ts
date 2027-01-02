@@ -3,6 +3,7 @@
 // parallel and stop at the first definitive result; known sites try L1 first.
 import { AppError, RetryableError, isCanceled, jobErrorFrom, toAppError } from './errors';
 import { detectDrmSignals, isUsableCandidate, refineCandidates } from './candidates';
+import { classifyMainMedia, hasAdHostToken, hasAdMediaKeyword } from './main-media';
 import { parseHtmlPage } from './html';
 import { parseMpd } from './manifest';
 import { inspectHls } from './hls';
@@ -40,6 +41,10 @@ export interface BrowserCapturedMedia {
   kind?: 'hls' | 'dash' | 'direct' | 'audio';
   contentType?: string;
   source: 'webRequest' | 'dom' | 'cdp';
+  /** Frame/initiator context of the captured request (main-media filtering signals). */
+  frameUrl?: string;
+  initiatorOrigin?: string;
+  referrer?: string;
 }
 
 export interface BrowserCaptureResult {
@@ -93,6 +98,8 @@ export interface AnalyzeResult {
   captcha: boolean;
   error?: JobError;
   note?: string;
+  /** Number of candidates classified as non-main (ads/recommended/embedded/standalone audio). */
+  filteredCount?: number;
 }
 
 interface LayerOutcome {
@@ -251,6 +258,7 @@ function directCandidate(url: string, kind: MediaKind, ext: string, confidence: 
     context: { referer: url, session: 'none' },
     variants: [variant],
     note: extra.note,
+    mainSignals: ['direct-url'],
   };
 }
 
@@ -369,6 +377,7 @@ async function runL0Hls(url: string, options: AnalyzeOptions): Promise<LayerOutc
     context: { referer: url, session: 'none' },
     variants: inspected.variants,
     note: outcome.note,
+    mainSignals: ['hls-manifest'],
   });
   return outcome;
 }
@@ -415,6 +424,8 @@ async function runL1(url: string, options: AnalyzeOptions): Promise<LayerOutcome
     return outcome;
   }
   if (parsed.kind !== 'video' || !parsed.candidate) return outcome;
+  // yt-dlp analyzed the current URL itself: its video entry is the page's main entry.
+  parsed.candidate.mainSignals = Array.from(new Set([...(parsed.candidate.mainSignals ?? []), 'ytdlp-main-entry']));
   if (parsed.candidate.drm) {
     outcome.drmSignals = parsed.candidate.drmSignals.length > 0 ? parsed.candidate.drmSignals : ['drm'];
     outcome.candidates.push(parsed.candidate);
@@ -488,6 +499,51 @@ function variantKindFromMedia(m: BrowserCapturedMedia, url: string): { kind: Med
   return { kind: 'video', ext, type: 'direct' };
 }
 
+/**
+ * Signals describing where a browser-captured media request came from: main-document DOM,
+ * third-party iframe, or an ad-ish third-party initiator.
+ */
+function browserMediaSignals(m: BrowserCapturedMedia, pageUrl: string): string[] {
+  const signals = ['browser-capture'];
+  if (m.source === 'dom') signals.push('dom-main-document');
+  let pageHost: string | undefined;
+  try {
+    pageHost = new URL(pageUrl).hostname.toLowerCase();
+  } catch {
+    pageHost = undefined;
+  }
+  if (m.frameUrl) {
+    try {
+      const frameHost = new URL(m.frameUrl).hostname.toLowerCase();
+      if (pageHost && frameHost !== pageHost) signals.push('third-party-frame');
+    } catch {
+      // ignore malformed frame URL
+    }
+  }
+  if (m.initiatorOrigin) {
+    try {
+      const initiator = new URL(m.initiatorOrigin);
+      const initiatorHost = initiator.hostname.toLowerCase();
+      if (pageHost && initiatorHost !== pageHost && (hasAdHostToken(m.initiatorOrigin) || hasAdMediaKeyword(m.initiatorOrigin))) {
+        signals.push('third-party-initiator');
+      }
+    } catch {
+      // ignore malformed initiator
+    }
+  }
+  if (m.referrer) {
+    try {
+      const refHost = new URL(m.referrer).hostname.toLowerCase();
+      if (pageHost && refHost !== pageHost && (hasAdHostToken(m.referrer) || hasAdMediaKeyword(m.referrer))) {
+        signals.push('third-party-initiator');
+      }
+    } catch {
+      // ignore malformed referrer
+    }
+  }
+  return Array.from(new Set(signals));
+}
+
 async function runL3(url: string, options: AnalyzeOptions): Promise<LayerOutcome> {
   const outcome = emptyOutcome('L3');
   const browserMs = options.timeouts?.browserMs ?? 25_000;
@@ -544,6 +600,7 @@ async function runL3(url: string, options: AnalyzeOptions): Promise<LayerOutcome
     if (/\.(jpe?g|png|gif|webp|svg|css|js|json)(?:$|[?#])/i.test(m.url) && !m.contentType?.startsWith('video/')) continue;
     const info = variantKindFromMedia(m, m.url);
     idx += 1;
+    const mediaSignals = browserMediaSignals(m, url);
     if (info.type === 'hls') {
       const headers = (await options.deps.getMediaHeaders?.(m.url, url).catch(() => undefined)) ?? undefined;
       const fetchWithHeaders: typeof fetch = headers
@@ -594,6 +651,7 @@ async function runL3(url: string, options: AnalyzeOptions): Promise<LayerOutcome
         context: { referer: url, session: 'analysis' },
         variants,
         note: '内嵌浏览器捕获（HLS）',
+        mainSignals: mediaSignals,
       });
       continue;
     }
@@ -622,6 +680,7 @@ async function runL3(url: string, options: AnalyzeOptions): Promise<LayerOutcome
             confidence: 0.72,
             context: { referer: url, session: 'analysis' },
             note: '内嵌浏览器捕获（DASH，yt-dlp 尽力）',
+            mainSignals: [...(c.mainSignals ?? []), ...mediaSignals],
           });
         }
       } catch (err) {
@@ -654,6 +713,7 @@ async function runL3(url: string, options: AnalyzeOptions): Promise<LayerOutcome
       context: { referer: url, session: 'analysis' },
       variants: [variant],
       note: `内嵌浏览器捕获（${m.source}）`,
+      mainSignals: mediaSignals,
     });
   }
   if (rejectedMedia > 0) {
@@ -859,9 +919,15 @@ export async function analyzeUrl(options: AnalyzeOptions): Promise<AnalyzeResult
   if (rejectedFinal > 0) notes.push(`已忽略 ${rejectedFinal} 个非公网/非法媒体地址`);
 
   const candidates = refineCandidates(all);
-  result.candidates = candidates;
+  const pageTitle = bestTitle(candidates, title);
+  const marked = classifyMainMedia(candidates, { pageUrl: url, pageTitle });
+  result.candidates = marked.candidates;
+  result.filteredCount = marked.filteredCount;
+  if (marked.filteredCount > 0) {
+    notes.push(`已过滤 ${marked.filteredCount} 个疑似广告/推荐/无关媒体（可在“显示全部媒体”中查看）`);
+  }
   result.drmSignals = Array.from(allDrm);
-  result.title = bestTitle(candidates, title);
+  result.title = pageTitle;
   result.loginRequired = loginRequired;
   result.captcha = captcha;
   result.browserUsed = layersTried.includes('L3');

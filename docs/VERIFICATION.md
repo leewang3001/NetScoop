@@ -101,3 +101,57 @@
 - 验证命令（工作区根，`cmd /c` 取真实退出码）：`pnpm --dir NetScoop install` exit 0（`verify/install-t5.log`）；`pnpm --dir NetScoop test` exit 0（18 文件 153 通过 + 1 联网跳过，`verify/test-t5h.log`）；`pnpm --dir NetScoop run build` exit 0（`verify/build-t5.log`）；`pnpm --dir NetScoop run package` 见 §5/`verify/package-t5*.log`（注：首次尝试因 `release/win-unpacked/resources/app.asar` 被外部进程锁定报 EBUSY，`scripts/package.mjs` 增加回退：在 `release-build/` 或时间戳目录构建后复制 `NetScoop.exe` 到 `release/`）。
 - **t4 集成轮最终复验（2027-01-01，提交 `ac9a27d` 后重跑）**：四条合同命令全部 exit 0 —— `verify/final-install.log`（约 1.5s）、`verify/final-test.log`（18 文件 153 通过 + 1 联网跳过，约 27.3s，vitest 24.57s）、`verify/final-build.log`（约 4.9s，构建脚本 3.2s）、`verify/final-package.log`（约 246.9s；本机两个 win-unpacked 的 app.asar 仍被外部进程锁定，脚本自动回退到 `release-build-<时间戳>/` 构建并复制到 `release/`）。最终 `release/NetScoop.exe` **205,519,873 字节（196.0 MiB）**，SHA256 `f02b36b830a86ef6b43f960020ac36345dd147bbc50398511f6d267566a74c06`；`node scripts\e2e-p4.mjs` 真机 GUI 自检 `pass=true`（`verify/e2e-p4/result-final.json`：冷启 16,987 ms、总 18,806 ms、输出 308,130 字节）。
 - 仍未验证：真实系统剪贴板（ClipWatch.exe → 服务）手动端到端（本轮未做人工交互，如实标注）；公网登录墙/验证码/CDP 辅通道/可见窗口；未加密 DASH 真实样本；设计 §4.2 全量统计基准；`yt-dlp` 真实流程本轮未重新联网下载（P2 记录仍为 t1 样本，yt-dlp 主路径在本轮的验证为本地 HLS 夹具）。
+
+## 8. m02054 轮验证（待扫货列表/全局快捷键扫货、MP4 优先、主视频过滤）
+
+本节记录用户 m02054 三项需求的实现与验证（2027-01-02，engineer）。§1–§7 保留为历史轮次；最终数字以本节为准。
+
+### 8.1 合同验证命令（工作区根，`cmd /c` 取真实退出码）
+
+| 命令 | 结果 | 日志 |
+|---|---|---|
+| `pnpm --dir NetScoop install` | exit 0（约 0.8s；仅 pnpm 的 `Ignored build scripts: electron-winstaller` 提示） | `verify/m02054-install.log` |
+| `pnpm --dir NetScoop run typecheck` | exit 0 | `verify/m02054-typecheck.log` |
+| `pnpm --dir NetScoop test` | exit 0 —— **22 个测试文件（21 通过 + 1 联网跳过），198 项中 197 通过 + 1 跳过**，约 36.5s | `verify/m02054-test.log` |
+| `pnpm --dir NetScoop run build` | exit 0（typecheck OK / renderer OK / main+preload OK，4.2s） | `verify/m02054-build.log` |
+| `pnpm --dir NetScoop run package` | 见 §8.4 | `verify/m02054-package.log` |
+
+### 8.2 测试覆盖（新增/更新）
+
+- 新增 `tests/hotkey.test.ts`（5）：默认 `CommandOrControl+Alt+S`、归一化别名、非法输入拒绝、XDownload `Ctrl+Alt+D` 冲突检测、显示标签。
+- 新增 `tests/pending.test.ts`（5）：入列顺序/去重、总量上限 500 与提示、移除/清空、`takePendingBatch` 25→20+5、持久化脱敏（`token=SECRET123` 落盘为 REDACTED、保留 `v=keep1` 与剪贴板序列号）、`normalizePendingItems` 容错。
+- 新增 `tests/main-media.test.ts`（14）：广告主机/关键词判定；主视频 + 内联广告 + 独立 MP3（`html-primary` 主、`html-audio-1` `unrelated-audio`、内联 `ad-keyword`、`filteredCount`、`decide` 仍 auto 主视频）；iframe 广告页；浏览器捕获第三方 frame/第三方 initiator；广告主机；低置信度唯一主媒体保留但需选择；仅有音频页；全部被过滤 → `choice` 且原因含“已默认过滤”；多主候选 → `choice`；直链永不被过滤；播放列表保留为主；`filterReasonLabel`。
+- 更新 `tests/candidates.test.ts`（+11）：MP4 优先（720p MP4 胜 1080p WebM；1080p/720p 上限内 MP4 优先；无 MP4 回退最佳并带“没有可用的 MP4 变体…回退”提示；`containerPreference:'any'` 恢复旧行为；m4v 视为 MP4；audio 预设不变）；`decide` 按 `main!==false` 过滤（忽略副候选、仅被过滤候选 → choice、多主候选 → choice、`containerPreference` 传递）。
+- 更新 `tests/html.test.ts`（+3）：`video` 与 `audio` 拆分出 `html-primary`（`html-video-tag`）与 `html-audio-1`（`unrelated-audio`）；`og:video` + iframe 广告/第三方 iframe 信号（`iframe-ad`、`iframe-third-party`）；JSON-LD/内联的 `mainSignals`。
+- 更新 `tests/state.test.ts`（+1）：`scoop`/`filteredCount`/`main`/`mainSignals`/`mainScore`/`filterReasons` 经 `stripJobForPersistence` 与 `normalizeLoadedJob` 往返保留，旧数据缺省安全。
+- 更新 `tests/e2e/offline.e2e.test.ts`（14→19）：新增夹具 `/main-ad.html`（主视频 + audio MP3 + iframe 广告 + 内联广告/推荐）、`/mp4-priority.html`（1080p WebM + 720p MP4 source）、`/no-mp4.html`（仅 1080p WebM）；新增 5 项服务路径用例：
+  1. 待扫货：空列表扫货 → 失败可见提示且不建任务；剪贴板入列不立即分析；重复入列忽略；`autoDownload=false` 下显式扫货仍自动下载并清空已消费项；
+  2. 待扫货跨重启：`pending.json` 不落敏感值，重启后脱敏项拒绝重放（提示重新复制）且不阻塞后续新复制 URL；新 URL 继续入新列表并可扫货完成；
+  3. 25 条待扫货 → 首次扫货 20 条、剩 5 条；第二次扫货 5 条、清空；
+  4. 主视频过滤端到端：仅主视频自动选中并开始下载，广告/iframe/MP3 保留但 `main:false`（`filteredCount` 与 `notice` 含“已过滤/显示全部媒体”），可手动选择被过滤项再切回主视频并完成；
+  5. MP4 优先端到端：720p MP4 胜过 1080p WebM；仅 WebM 时回退并提示“没有可用的 MP4 变体/回退”。
+- 既有 14 项离线 e2e 与其余单元测试全部保持通过（回归）。
+
+### 8.3 实现要点与文档
+
+- 规则/阈值/信号/局限：新增 `docs/MAIN_MEDIA_FILTERING.md`；README 与 DESIGN §10.1 第 7–9 条同步；README 功能/设置/数据文件/仓库结构/测试数更新。
+- 新增模块：`src/core/hotkey.ts`（归一化/冲突检测/显示标签）、`src/core/pending.ts`（待扫货纯逻辑与持久化脱敏）、`src/core/main-media.ts`（多信号评分 + 硬规则 + 唯一主媒体保护）；`src/core/candidates.ts`（MP4 优先与 `decide` 主媒体过滤）、`src/core/html.ts`（video/audio 拆分、iframe/ad 信号）、`src/core/analyze.ts`（主媒体标记、L3 上下文信号、`filteredCount`）、`src/core/settings.ts` / `types.ts` / `state.ts`；`src/main/service.ts`（`pending` 持久化、`addPendingUrls`/`removePending`/`clearPending`/`scoopPending`、`scoop` 强制自动下载）、`src/main/main.ts`（全局快捷键注册/注销/通知、剪贴板→待扫货默认、IPC、selftest 钩子）、`src/main/browser.ts`（frame/initiator/referrer 元数据）；`src/shared/api.ts` / `preload.ts` / `renderer/*`（待扫货面板、快捷键设置与状态、显示全部媒体切换、被过滤计数与徽标）。
+
+### 8.4 打包与真机自检
+
+- 首次 `pnpm --dir NetScoop run package`（`verify/m02054-package.log`）：构建成功，但 electron-builder 在写 `release/NetScoop.exe` 时卡在 `output file is locked for writing => waiting for unlock...` 直到 pnpm runner 300s 无输出被 SIGKILL（exit 1）。原因：用户正在运行的 NetScoop 来自 `release/NetScoop.exe`（PID 25380，portable 启动器仍持有旧 exe；实测写打开与重命名均被 Windows 拒绝）。未杀用户进程、未改用户配置。
+- 修复 `scripts/package.mjs`：开始前检测 `release/NetScoop.exe` 是否被占用，占用或 `release/win-unpacked` 不可删时自动改用 `release-build*` 输出目录构建 portable；构建完成后若 `release/NetScoop.exe` 已解锁则覆盖就位，仍被占用则把新 exe 放到 `release/NetScoop-next.exe` 并在日志提示关闭 NetScoop 后复制/重跑。
+- 第二次 `pnpm --dir NetScoop run package`（`verify/m02054-package2.log`）：**exit 0**；新 portable exe 产出在 `release-build/NetScoop.exe` 与 `release/NetScoop-next.exe`（旧 `release/NetScoop.exe` 因用户实例占用保持 2027-01-01 版本）。
+  - `release/NetScoop-next.exe`：**205,527,428 字节**，SHA256 `ea773d45bd43931fa7a677c9b52790b56cf1f43e3789ee3de59cc2cefabc89bc`（与 `release-build/NetScoop.exe` 相同）。
+  - 用户关闭 NetScoop 后重跑 `pnpm --dir NetScoop run package`（或把 `release/NetScoop-next.exe` 复制为 `release/NetScoop.exe`）即可让正式路径就位；按 captain 修订的验收第 9 项，占用期间允许交付 `release/NetScoop-next.exe` 并如实记录。
+- 隔离真机自检（`verify/m02054-selftest.mjs`，隔离 `NETSCOOP_USER_DATA/OUTPUT_DIR/BIN_DIR/COOKIES_DIR`，`NETSCOOP_SELFTEST_PENDING=本地 page.html`（含主视频 + 一个独立 audio）, `NETSCOOP_SELFTEST_SCOOP=1`（与全局快捷键同一代码路径）, `NETSCOOP_SELFTEST_QUIT=1`，不触碰用户实例/配置）：
+  - 直接启动 `release/NetScoop-next.exe` 时**未能验证新代码**：portable 自解压到 `%TEMP%\NetScoop`，该目录正被用户运行中的旧实例占用，自解压保留了旧 `app.exe`，启动的仍是旧版本（日志无扫货设置字段、无待扫货自检行、超时）；不据此认定新 exe 失败，仅记录 portable 共享解压目录的环境限制（旧实例关闭后再启动 `NetScoop-next.exe` 不会存在此冲突）。
+  - 改用同一次构建产出的新解包版 `release-build/win-unpacked/NetScoop.exe`（SHA256 `0d9c317b47d893421b578ca1385a7e804cf24e74381d5a65b1e581b140017283`）跑同一自检：**pass=true**（`verify/m02054-selftest/result.json`）——冷启至服务就绪 5,738 ms、总 8,049 ms；日志 `扫货快捷键已注册：Ctrl/Cmd+Alt+S`；待扫货 1 → 扫货提交 1 个、剩余 0；任务 `state=completed`、`source=scoop`、`scoop=true`、`selectedCandidateId=html-primary`、`filteredCount=1`（独立 audio 被过滤）、`pendingCount=0`、输出 `m02054 selftest page_video.mp4` 308,130 字节；退出码 0。说明：自检中快捷键为注册成功路径（隔离 userData），未做真实按键触发。
+
+### 8.5 未验证 / 限制（如实记录）
+
+- 真实操作系统级全局快捷键触发（有无主窗口焦点、隐藏到托盘、与 XDownload `Ctrl+Alt+D` 同按的实机交互）未在本轮自动化中端到端验证：`globalShortcut.register` 逻辑、设置变更重注册、退出注销、失败提示均为代码审阅 + 类型检查 + 单元测试（`hotkey.test.ts`）覆盖；在打包 exe 中注册成功/失败日志未做人工按键验证。
+- 真实系统剪贴板端到端（ClipWatch.exe → 待扫货列表）未人工验证；逻辑经 `tests/e2e/offline.e2e.test.ts` 以 `addPendingUrls` 服务路径覆盖。
+- 主媒体过滤在真实公网站点（含 SPA、加密/签名流、动态注入、同域广告、反爬）上的精度未做实测；阈值为启发式（0.5/0.8），可能误判少数站点，可通过“显示全部媒体”手动选择；已知局限见 `docs/MAIN_MEDIA_FILTERING.md`。
+- `pnpm test` 默认不联网：`tests/real/ytdlp.real.test.ts` 1 项保持跳过。
+- 未改动 XDownload、未创建 GitHub Release、未上传 exe、未提交 `release/`/临时验证文件（`verify/*.log` 在工作区根，非仓库内）。

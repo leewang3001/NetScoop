@@ -52,6 +52,13 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Request context sent along with a captured media URL (main-frame vs iframe vs ad-ish initiator). */
+interface CaptureMeta {
+  frameUrl?: string;
+  initiatorOrigin?: string;
+  referrer?: string;
+}
+
 export interface BrowserManagerOptions {
   /** %LOCALAPPDATA%\NetScoop\tmp\cookies */
   cookiesDir: string;
@@ -63,7 +70,7 @@ export class BrowserManager {
   readonly ses: Session;
   readonly userAgent: string;
   private readonly cookiesDir: string;
-  private readonly captureHandlers = new Map<number, (url: string, resourceType?: string) => void>();
+  private readonly captureHandlers = new Map<number, (url: string, resourceType?: string, meta?: CaptureMeta) => void>();
   private cookieCounter = 0;
   private readonly openWindows = new Set<BrowserWindow>();
 
@@ -84,7 +91,11 @@ export class BrowserManager {
       const handler = details.webContentsId !== undefined ? this.captureHandlers.get(details.webContentsId) : undefined;
       if (handler) {
         try {
-          handler(details.url, details.resourceType);
+          handler(details.url, details.resourceType, {
+            frameUrl: details.frame?.url,
+            initiatorOrigin: details.initiatorOrigin,
+            referrer: details.referrer,
+          });
         } catch {
           // capture must never break requests
         }
@@ -143,7 +154,13 @@ export class BrowserManager {
     const wc = win.webContents;
     const wcId = wc.id;
 
-    const addMedia = (rawUrl: string, resourceType?: string, contentType?: string, source: BrowserCapturedMedia['source'] = 'webRequest'): void => {
+    const addMedia = (
+      rawUrl: string,
+      resourceType?: string,
+      contentType?: string,
+      source: BrowserCapturedMedia['source'] = 'webRequest',
+      meta?: CaptureMeta,
+    ): void => {
       let parsed: URL;
       try {
         parsed = new URL(rawUrl);
@@ -152,7 +169,15 @@ export class BrowserManager {
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
       const normalized = parsed.toString();
-      if (media.has(normalized) || media.size >= 30) return;
+      const existing = media.get(normalized);
+      if (existing) {
+        // Keep the first classification, but enrich missing request context from later sightings.
+        if (!existing.frameUrl && meta?.frameUrl) existing.frameUrl = meta.frameUrl;
+        if (!existing.initiatorOrigin && meta?.initiatorOrigin) existing.initiatorOrigin = meta.initiatorOrigin;
+        if (!existing.referrer && meta?.referrer) existing.referrer = meta.referrer;
+        return;
+      }
+      if (media.size >= 30) return;
       const cls = classifyUrl(normalized);
       const ct = (contentType ?? '').split(';')[0].trim().toLowerCase();
       const isMediaCt =
@@ -163,10 +188,18 @@ export class BrowserManager {
       if (ct === 'application/vnd.apple.mpegurl' || ct === 'application/x-mpegurl') kind = 'hls';
       if (ct === 'application/dash+xml') kind = 'dash';
       if (ct.startsWith('audio/') && kind !== 'hls' && kind !== 'dash') kind = 'audio';
-      media.set(normalized, { url: normalized, kind, contentType: ct || undefined, source });
+      media.set(normalized, {
+        url: normalized,
+        kind,
+        contentType: ct || undefined,
+        source,
+        frameUrl: meta?.frameUrl,
+        initiatorOrigin: meta?.initiatorOrigin,
+        referrer: meta?.referrer,
+      });
     };
 
-    this.captureHandlers.set(wcId, (u, rt) => addMedia(u, rt, undefined, 'webRequest'));
+    this.captureHandlers.set(wcId, (u, rt, meta) => addMedia(u, rt, undefined, 'webRequest', meta));
 
     try {
       wc.debugger.attach('1.3');
@@ -212,8 +245,9 @@ export class BrowserManager {
           // ignore
         }
         if (dom) {
-          for (const u of dom.videos ?? []) addMedia(u, undefined, undefined, 'dom');
-          for (const u of dom.resources ?? []) addMedia(u, undefined, undefined, 'dom');
+          const domFrameUrl = finalUrl;
+          for (const u of dom.videos ?? []) addMedia(u, undefined, undefined, 'dom', { frameUrl: domFrameUrl });
+          for (const u of dom.resources ?? []) addMedia(u, undefined, undefined, 'dom', { frameUrl: domFrameUrl });
           if (dom.title) title = dom.title;
           for (const s of dom.drm ?? []) drm.add(s);
           if (dom.loginRequired) loginRequired = true;

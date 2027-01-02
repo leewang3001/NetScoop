@@ -5,7 +5,7 @@
 // patched fs rejects opening/writing .asar paths ("Invalid package"), so packaging must run on a
 // stock Node.js runtime. If we detect Electron's Node, re-exec this script with a real node.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, rmSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, openSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,19 +44,37 @@ const projectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const targets = createTargets([Platform.WINDOWS], 'portable', 'x64');
 const releaseDir = path.join(projectDir, 'release');
 const defaultUnpacked = path.join(releaseDir, 'win-unpacked');
+const releaseExe = path.join(releaseDir, 'NetScoop.exe');
+
+function isWriteLocked(file) {
+  if (!existsSync(file)) return false;
+  try {
+    const fd = openSync(file, 'r+');
+    closeSync(fd);
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 // If a previous `win-unpacked` is still held open by another process (antivirus/scanner/locked
-// file), electron-builder fails with EBUSY while replacing resources/app.asar. In that case build
-// into `release-build/` and copy the finished portable exe over release/NetScoop.exe.
+// file), electron-builder fails with EBUSY while replacing resources/app.asar. The same happens
+// when the user is still running `release/NetScoop.exe` (portable launcher): the portable target
+// waits forever for the output file to unlock. In either case build into `release-build*` first,
+// then install the finished portable exe as release/NetScoop.exe when it is writable (never kill
+// a running NetScoop instance; if it still holds the old exe, leave the new one beside it).
 let outputDir = releaseDir;
 let useAltOutput = false;
 try {
+  if (isWriteLocked(releaseExe)) {
+    throw Object.assign(new Error('release/NetScoop.exe is in use'), { code: 'EBUSY' });
+  }
   if (existsSync(defaultUnpacked)) {
     rmSync(defaultUnpacked, { recursive: true, force: true, maxRetries: 2 });
   }
 } catch (err) {
   console.warn(
-    `[package] release/win-unpacked is locked (${err?.code || err?.message || err}); trying an alternate output directory`,
+    `[package] release output is locked (${err?.code || err?.message || err}); trying an alternate output directory`,
   );
   const altCandidates = [
     path.join(projectDir, 'release-build'),
@@ -88,11 +106,21 @@ try {
   });
   if (useAltOutput) {
     const builtExe = path.join(outputDir, 'NetScoop.exe');
-    const releaseExe = path.join(releaseDir, 'NetScoop.exe');
-    copyFileSync(builtExe, releaseExe);
-    console.log(`[package] copied ${builtExe} -> ${releaseExe}`);
+    try {
+      copyFileSync(builtExe, releaseExe);
+      console.log(`[package] copied ${builtExe} -> ${releaseExe}`);
+      console.log('[package] done: release/NetScoop.exe');
+    } catch (copyErr) {
+      if (copyErr?.code !== 'EBUSY' && copyErr?.code !== 'EPERM' && copyErr?.code !== 'EACCES') throw copyErr;
+      const parkedExe = path.join(releaseDir, 'NetScoop-next.exe');
+      copyFileSync(builtExe, parkedExe);
+      console.warn(
+        `[package] release/NetScoop.exe is still held by a running NetScoop instance; left the new build at ${parkedExe} (and ${builtExe}). Close NetScoop and copy it over release/NetScoop.exe, or re-run \`pnpm run package\`.`,
+      );
+    }
+  } else {
+    console.log('[package] done: release/NetScoop.exe');
   }
-  console.log('[package] done: release/NetScoop.exe');
 } catch (err) {
   console.error('[package] failed:', err?.stack || err);
   process.exit(1);

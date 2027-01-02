@@ -1,7 +1,8 @@
 // Settings defaults and sanitisation. All persistence/clamping rules live here so the
 // main process, renderer and tests agree on valid ranges.
 import { join } from 'node:path';
-import type { QualityPreset, Settings, SettingsPatch } from './types';
+import { DEFAULT_SCOOP_HOTKEY, normalizeScoopHotkey } from './hotkey';
+import type { ContainerPreference, QualityPreset, Settings, SettingsPatch } from './types';
 
 export const SETTINGS_SCHEMA_VERSION = 1;
 export const CLIPBOARD_INTERVAL_MIN = 50;
@@ -47,9 +48,15 @@ export function defaultSettings(homedir: string): Settings {
     namingTemplate: '{title}_{resolution}',
     // User revision m01843 (2): highest available by default; no implicit 1080p cap.
     qualityPreset: 'max',
+    // User revision m02054: highest-quality MP4 by default; non-MP4 only as a fallback.
+    containerPreference: 'mp4',
     // First-run consent: clipboard monitoring stays off until the user explicitly agrees.
     clipboardConsent: false,
     clipboardEnabled: false,
+    pendingListEnabled: true,
+    showAllMedia: false,
+    scoopHotkeyEnabled: true,
+    scoopHotkey: DEFAULT_SCOOP_HOTKEY,
     clipboardIntervalMs: 100,
     clipboardDebounceMs: CLIPBOARD_DEBOUNCE_DEFAULT,
     autoDownload: true,
@@ -84,13 +91,29 @@ export function sanitizeSettings(raw: unknown, base: Settings): Settings {
   const qualityPreset: QualityPreset = QUALITY_PRESETS.includes(quality as QualityPreset) ? (quality as QualityPreset) : base.qualityPreset;
   const clipboardConsent = asBool(pick('clipboardConsent'), base.clipboardConsent);
   const clipboardEnabled = clipboardConsent && asBool(pick('clipboardEnabled'), base.clipboardEnabled);
+  const containerRaw = pick('containerPreference');
+  const containerPreference: ContainerPreference = containerRaw === 'any' || containerRaw === 'mp4' ? containerRaw : base.containerPreference;
+  const hotkeyRaw = pick('scoopHotkey');
+  // Empty string is an explicit "disable" (same as unchecking the toggle); an invalid
+  // accelerator keeps the previous valid value instead of silently breaking the hotkey.
+  const scoopHotkey =
+    typeof hotkeyRaw === 'string'
+      ? hotkeyRaw.trim() === ''
+        ? ''
+        : (normalizeScoopHotkey(hotkeyRaw) ?? base.scoopHotkey)
+      : base.scoopHotkey;
   return {
     schemaVersion: SETTINGS_SCHEMA_VERSION,
     outputDir,
     namingTemplate,
     qualityPreset,
+    containerPreference,
     clipboardConsent,
     clipboardEnabled,
+    pendingListEnabled: asBool(pick('pendingListEnabled'), base.pendingListEnabled),
+    showAllMedia: asBool(pick('showAllMedia'), base.showAllMedia),
+    scoopHotkeyEnabled: asBool(pick('scoopHotkeyEnabled'), base.scoopHotkeyEnabled),
+    scoopHotkey,
     clipboardIntervalMs: clampInt(pick('clipboardIntervalMs'), base.clipboardIntervalMs, LIMITS.clipboardIntervalMs),
     clipboardDebounceMs: clampInt(pick('clipboardDebounceMs'), base.clipboardDebounceMs, LIMITS.clipboardDebounceMs),
     autoDownload: asBool(pick('autoDownload'), base.autoDownload),

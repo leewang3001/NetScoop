@@ -29,11 +29,25 @@
           placeholder="粘贴媒体页面链接、直链或 m3u8 链接（每行一个，也可直接粘贴整段文本）&#10;支持批量：自动识别、去重，不弹确认框；单批最多 20 个链接"
         ></textarea>
         <div class="ingest-actions">
-          <button id="btn-add" class="btn primary" data-action="ingest">添加链接</button>
+          <button id="btn-add" class="btn primary" data-action="ingest">添加链接并立即分析</button>
+          <button class="btn" data-action="pending-add">加入待扫货</button>
           <button class="btn" data-action="paste-ingest">读取剪贴板并添加</button>
-          <span class="hint">不强制登录；公开内容直接处理。遇到多候选时在任务里选择，不会要求先登录。</span>
+          <span class="hint">不强制登录；公开内容直接处理。加入待扫货的链接按快捷键/“立即扫货”批量提交；遇到多候选时在任务里选择。</span>
         </div>
         <div id="ingest-msg" class="inline-msg"></div>
+      </section>
+
+      <section id="pending-panel" class="section pending-panel">
+        <div class="inline-row pending-head">
+          <h2>待扫货列表 <span id="pending-count" class="count">0</span></h2>
+          <span id="pending-hotkey" class="hint"></span>
+          <button class="btn primary" data-action="pending-scoop">立即扫货</button>
+          <button class="btn" data-action="pending-clear">清空列表</button>
+        </div>
+        <div class="section-desc">
+          剪贴板监听捕获的链接，以及上方“加入待扫货”的链接先进入这里（不立即分析/下载）。按全局快捷键或“立即扫货”一次提交最多 20 个：解析 → 主视频过滤 → 自动下载；提交后清空已消费项，超出部分留待下次。
+        </div>
+        <div id="pending-list"></div>
       </section>
 
       <nav class="tabs" role="tablist">

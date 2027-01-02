@@ -1,6 +1,6 @@
 // Candidate model helpers: DRM detection, filtering, quality selection and auto/choice decision.
 // All rules here are pure functions so they are covered by unit tests.
-import type { Candidate, QualityPreset, Variant } from './types';
+import type { Candidate, ContainerPreference, QualityPreset, Variant } from './types';
 
 // ---------- DRM detection ----------
 
@@ -158,18 +158,27 @@ function compareQuality(a: Variant, b: Variant, preset: QualityPreset): number {
 
 const AUDIO_EXTS = new Set(['mp3', 'm4a', 'aac', 'flac', 'ogg', 'oga', 'opus', 'wav']);
 
+/** True when the variant's container (or extension) is MP4-family. */
+export function isMp4Variant(v: Variant): boolean {
+  const c = (v.container ?? v.ext ?? '').toLowerCase();
+  return c.startsWith('mp4') || c === 'm4v';
+}
+
 function isAudioVariant(v: Variant): boolean {
   return v.kind === 'audio' || v.audioOnly === true || (v.vcodec !== undefined && /^(none|)$/i.test(v.vcodec) && AUDIO_EXTS.has((v.ext ?? '').toLowerCase()));
 }
 
 /**
  * Pick the best variant for the configured quality preset.
- *  - max: highest resolution, tie-break MP4 > H.264 > AAC > bitrate
+ *  - default container preference 'mp4' (user revision m02054): among variants within the
+ *    quality cap, only MP4 variants compete (highest resolution first, then codec/bitrate).
+ *    A higher-resolution WebM/MKV never overrides an available MP4. Only when no MP4
+ *    variant exists does it fall back to the best available format, with an explicit note.
  *  - 1080p / 720p: highest <= cap; if only higher streams exist, lowest above cap (+onlyHigher note)
  *  - audio: best audio-only stream; if none, best muxed stream (+noAudioOnly note, no transcoding)
  * DRM/live variants are never selected.
  */
-export function selectVariant(candidate: Candidate, preset: QualityPreset): SelectionResult | null {
+export function selectVariant(candidate: Candidate, preset: QualityPreset, containerPreference: ContainerPreference = 'mp4'): SelectionResult | null {
   const usable = candidate.variants.filter(isUsableVariant);
   if (usable.length === 0) return null;
 
@@ -196,31 +205,51 @@ export function selectVariant(candidate: Candidate, preset: QualityPreset): Sele
   if (!pool.length) return null;
 
   if (cap === undefined) {
-    const sorted = [...pool].sort((a, b) => compareQuality(a, b, preset));
-    return { variant: sorted[0], onlyHigher: false, noAudioOnly: false };
+    return pickWithContainer(pool, preset, false, containerPreference);
   }
   const under = pool.filter((v) => (v.height ?? 0) > 0 && (v.height ?? 0) <= cap);
   if (under.length > 0) {
-    const sorted = [...under].sort((a, b) => compareQuality(a, b, preset));
-    return { variant: sorted[0], onlyHigher: false, noAudioOnly: false };
+    return pickWithContainer(under, preset, false, containerPreference);
   }
   // No stream at or below the cap: take the lowest available above the cap and flag it.
   const above = pool.filter((v) => (v.height ?? 0) > cap);
   if (above.length > 0) {
-    const sorted = [...above].sort((a, b) => {
-      const h = (a.height ?? 0) - (b.height ?? 0);
-      return h !== 0 ? h : compareQuality(a, b, preset);
-    });
-    return {
-      variant: sorted[0],
-      onlyHigher: true,
-      noAudioOnly: false,
-      note: `站点仅提供高于 ${preset} 的清晰度，已选择可用的最低更高清晰度（${sorted[0].height ?? '?'}p）。`,
-    };
+    const lowest = Math.min(...above.map((v) => v.height ?? 0));
+    // Only the lowest available resolution is considered; MP4 still wins within that height.
+    const atLowest = above.filter((v) => (v.height ?? 0) === lowest);
+    const picked = pickWithContainer(atLowest, preset, true, containerPreference);
+    const higherNote = `站点仅提供高于 ${preset} 的清晰度，已选择可用的最低更高清晰度（${picked.variant.height ?? '?'}p）。`;
+    return { ...picked, note: picked.note ? `${higherNote} ${picked.note}` : higherNote };
   }
   // Unknown heights: use best quality.
-  const sorted = [...pool].sort((a, b) => compareQuality(a, b, preset));
-  return { variant: sorted[0], onlyHigher: false, noAudioOnly: false };
+  return pickWithContainer(pool, preset, false, containerPreference);
+}
+
+/**
+ * Choose from the already cap-filtered pool. With containerPreference 'mp4', restrict the
+ * competition to MP4 variants when at least one exists; otherwise fall back to the whole
+ * pool and record an explicit note so the UI/task can tell the user.
+ */
+function pickWithContainer(pool: Variant[], preset: QualityPreset, onlyHigher: boolean, preference: ContainerPreference): SelectionResult {
+  const sortPool = (list: Variant[]): Variant[] =>
+    [...list].sort((a, b) => compareQuality(a, b, preset));
+  if (preference !== 'mp4') {
+    const sorted = sortPool(pool);
+    return { variant: sorted[0], onlyHigher, noAudioOnly: false };
+  }
+  const mp4 = pool.filter(isMp4Variant);
+  if (mp4.length > 0) {
+    const sorted = sortPool(mp4);
+    return { variant: sorted[0], onlyHigher, noAudioOnly: false };
+  }
+  const sorted = sortPool(pool);
+  const best = sorted[0];
+  return {
+    variant: best,
+    onlyHigher,
+    noAudioOnly: false,
+    note: `没有可用的 MP4 变体，已回退到最佳可用格式（${variantLabel(best)}）。`,
+  };
 }
 
 // ---------- decision ----------
@@ -235,8 +264,13 @@ export type Decision =
  * Auto only for a single high-confidence primary media; multiple distinct candidates go to
  * `needs_choice`. Never blocks on login: candidates are shown regardless of session state.
  */
-export function decide(candidates: Candidate[], preset: QualityPreset, opts: { minAutoConfidence?: number } = {}): Decision {
+export function decide(
+  candidates: Candidate[],
+  preset: QualityPreset,
+  opts: { minAutoConfidence?: number; containerPreference?: ContainerPreference } = {},
+): Decision {
   const minConfidence = opts.minAutoConfidence ?? 0.8;
+  const containerPreference = opts.containerPreference ?? 'mp4';
   const refined = refineCandidates(candidates);
   const withVariants = refined.filter((c) => c.variants.length > 0);
   // Keep DRM-flagged candidates even when they have no variants (e.g. an encrypted DASH MPD),
@@ -254,22 +288,35 @@ export function decide(candidates: Candidate[], preset: QualityPreset, opts: { m
     return { action: 'none', reason: '没有找到可用候选' };
   }
 
-  if (usable.length === 1) {
-    const candidate = usable[0];
-    const selection = selectVariant(candidate, preset);
+  // Main-media filtering: candidates classified as ads/promo/recommended/unrelated audio
+  // (main === false) never drive an automatic download. Plain candidates without a
+  // classification behave exactly as before.
+  const mainPool = usable.filter((c) => c.main !== false);
+  const otherPool = usable.filter((c) => c.main === false);
+  if (mainPool.length === 0) {
+    return {
+      action: 'choice',
+      candidates: usable,
+      reason: `仅发现 ${otherPool.length} 个疑似广告/推荐/无关音频的媒体，已默认过滤；如确认需要，请在任务中展开“显示全部媒体”后手动选择。`,
+    };
+  }
+
+  if (mainPool.length === 1) {
+    const candidate = mainPool[0];
+    const selection = selectVariant(candidate, preset, containerPreference);
     if (selection) {
       if (candidate.confidence >= minConfidence && !candidate.drm) return { action: 'auto', candidate, selection };
       return {
         action: 'choice',
-        candidates: usable,
+        candidates: mainPool,
         reason: `候选置信度较低（${Math.round(candidate.confidence * 100)}%），请确认后下载。`,
       };
     }
   }
   return {
     action: 'choice',
-    candidates: usable,
-    reason: usable.length > 1 ? `发现 ${usable.length} 个候选，请选择要保存的媒体。` : '需要选择下载格式。',
+    candidates: mainPool,
+    reason: mainPool.length > 1 ? `发现 ${mainPool.length} 个候选，请选择要保存的媒体。` : '需要选择下载格式。',
   };
 }
 

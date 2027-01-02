@@ -110,4 +110,60 @@ describe('parseHtmlPage (L2 static HTML)', () => {
     const urls = result.candidates.flatMap((c) => c.variants.map((v) => v.url ?? ''));
     expect(urls).toEqual([]);
   });
+
+  it('keeps video main media primary and splits a page <audio> stream into a separate lower-confidence candidate', () => {
+    const html = `
+      <html><body>
+        <video src="/media/main.mp4"><source src="/media/main-720.webm" type="video/webm"></video>
+        <audio src="/media/bgm.mp3"></audio>
+      </body></html>`;
+    const result = parseHtmlPage(html, PAGE);
+    const primary = result.candidates.find((c) => c.id === 'html-primary')!;
+    expect(primary.kind).toBe('video');
+    expect(primary.variants.map((v) => v.url)).toEqual(['https://example.com/media/main.mp4', 'https://example.com/media/main-720.webm']);
+    expect(primary.mainSignals).toContain('html-video-tag');
+    const audioCand = result.candidates.find((c) => c.id === 'html-audio-1')!;
+    expect(audioCand.kind).toBe('audio');
+    expect(audioCand.confidence).toBeCloseTo(0.55);
+    expect(audioCand.note).toBe('页面 audio 标签');
+    expect(audioCand.variants[0].url).toBe('https://example.com/media/bgm.mp3');
+    expect(audioCand.variants[0].ext).toBe('mp3');
+    expect(audioCand.mainSignals).toEqual(['html-audio-tag']);
+  });
+
+  it('marks og:video candidates and iframe-hosted embedded media with the right signals', () => {
+    const html = `
+      <html><head><meta property="og:video" content="https://example.com/media/og-main.mp4"></head>
+      <body>
+        <iframe src="https://ads.example.net/embed/frame.html"></iframe>
+        <iframe src="https://player.other.example/embed/1.html"></iframe>
+        <script>
+          window.cfg = {
+            "ad": "https://ads.example.net/pre-roll.mp4",
+            "embed": "https://player.other.example/embed/clip.mp4"
+          };
+        </script>
+      </body></html>`;
+    const result = parseHtmlPage(html, PAGE);
+    const primary = result.candidates.find((c) => c.id === 'html-primary')!;
+    expect(primary.mainSignals).toContain('og-video');
+    const ad = result.candidates.find((c) => c.variants.some((v) => v.url === 'https://ads.example.net/pre-roll.mp4'))!;
+    expect(ad.mainSignals).toContain('iframe-ad');
+    expect(ad.mainSignals).toContain('inline-config');
+    const embed = result.candidates.find((c) => c.variants.some((v) => v.url === 'https://player.other.example/embed/clip.mp4'))!;
+    expect(embed.mainSignals).toContain('iframe-third-party');
+  });
+
+  it('tags JSON-LD and inline-config candidates with main signals', () => {
+    const html = `
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"VideoObject","name":"LD 视频","contentUrl":"https://cdn.example.com/ld.mp4"}
+      </script>
+      <script>window.playerConfig = {"mp4":"/media/inline.mp4"};</script>`;
+    const result = parseHtmlPage(html, PAGE);
+    const ld = result.candidates.find((c) => c.note === 'JSON-LD')!;
+    expect(ld.mainSignals).toContain('json-ld');
+    const inline = result.candidates.find((c) => c.note === '内联媒体配置')!;
+    expect(inline.mainSignals).toContain('inline-config');
+  });
 });

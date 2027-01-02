@@ -2,6 +2,7 @@
 // twitter:player:stream, JSON-LD, and inline media configs. Pure string parsing
 // (no DOM, no script execution) so it is safe and unit-testable.
 import { detectDrmSignals } from './candidates';
+import { hasAdHostToken } from './main-media';
 import type { Candidate, MediaKind, Variant } from './types';
 import { AUDIO_EXTS, classifyUrl, resolveHttpUrl, siteFromUrl, VIDEO_EXTS } from './url';
 
@@ -98,15 +99,29 @@ function extFor(url: string, type?: string): { ext: string; kind: MediaKind; man
   return { ext: ext || 'mp4', kind: ext ? (AUDIO_EXTS.has(ext) ? 'audio' : 'video') : 'video', manifest: null };
 }
 
-function collectMediaTagVariants(html: string, pageUrl: string): Variant[] {
-  const variants: Variant[] = [];
-  const push = (src: string | undefined, type?: string, note?: string): void => {
+interface MediaTagVariants {
+  video: Variant[];
+  audio: Variant[];
+}
+
+/**
+ * Collect variants from <video>/<audio> tags and their <source> children, keeping the
+ * video and audio streams apart so a page's background music / standalone MP3 candidate
+ * can be told apart from its main video. <source> belongs to the nearest open tag.
+ */
+function collectMediaTagVariants(html: string, pageUrl: string): MediaTagVariants {
+  const video: Variant[] = [];
+  const audio: Variant[] = [];
+  let counter = 0;
+  let current: 'video' | 'audio' | null = null;
+  const push = (target: Variant[], src: string | undefined, type?: string, note?: string): void => {
     if (!src) return;
     const url = resolveHttpUrl(pageUrl, src);
     if (!url) return;
     const info = extFor(url, type);
-    variants.push({
-      id: `html-${variants.length + 1}`,
+    counter += 1;
+    target.push({
+      id: `html-${counter}`,
       url,
       kind: info.kind,
       ext: info.ext,
@@ -116,25 +131,61 @@ function collectMediaTagVariants(html: string, pageUrl: string): Variant[] {
       note,
     });
   };
-  // <video ...> tags (including data-src lazy attributes)
-  for (const m of html.matchAll(/<video\b([^>]*)>/gi)) {
-    const attrs = parseAttrs(m[1]);
-    push(attrs.src, attrs.type);
-    push(attrs['data-src'], attrs.type);
-    push(attrs['data-video-src'], attrs.type);
+  for (const m of html.matchAll(/<(\/?)(video|audio|source)\b([^>]*)>/gi)) {
+    const closing = m[1] === '/';
+    const tag = m[2].toLowerCase() as 'video' | 'audio' | 'source';
+    if (closing) {
+      if ((tag === 'video' && current === 'video') || (tag === 'audio' && current === 'audio')) current = null;
+      continue;
+    }
+    const attrs = parseAttrs(m[3]);
+    if (tag === 'video') {
+      current = 'video';
+      push(video, attrs.src, attrs.type);
+      push(video, attrs['data-src'], attrs.type);
+      push(video, attrs['data-video-src'], attrs.type);
+    } else if (tag === 'audio') {
+      current = 'audio';
+      push(audio, attrs.src, attrs.type);
+      push(audio, attrs['data-src'], attrs.type);
+    } else {
+      const target = current === 'audio' ? audio : video;
+      push(target, attrs.src, attrs.type);
+      push(target, attrs['data-src'], attrs.type);
+    }
   }
-  // <source ...> tags (inside or outside video)
-  for (const m of html.matchAll(/<source\b([^>]*)>/gi)) {
+  return { video, audio };
+}
+
+/** Hostnames of <iframe src> frames on the page (used to spot embedded third-party media). */
+function collectIframeHosts(html: string, pageUrl: string): Set<string> {
+  const hosts = new Set<string>();
+  for (const m of html.matchAll(/<iframe\b([^>]*)>/gi)) {
     const attrs = parseAttrs(m[1]);
-    push(attrs.src, attrs.type);
-    push(attrs['data-src'], attrs.type);
+    const url = resolveHttpUrl(pageUrl, attrs.src);
+    if (!url) continue;
+    try {
+      hosts.add(new URL(url).hostname.toLowerCase());
+    } catch {
+      // ignore malformed
+    }
   }
-  // <audio ...>
-  for (const m of html.matchAll(/<audio\b([^>]*)>/gi)) {
-    const attrs = parseAttrs(m[1]);
-    push(attrs.src, attrs.type);
+  return hosts;
+}
+
+function embeddedSignals(url: string, pageUrl: string, iframeHosts: Set<string>): string[] {
+  const signals: string[] = [];
+  try {
+    const u = new URL(url);
+    const pageHost = new URL(pageUrl).hostname.toLowerCase();
+    const host = u.hostname.toLowerCase();
+    if (iframeHosts.has(host) && host !== pageHost) {
+      signals.push(hasAdHostToken(url) ? 'iframe-ad' : 'iframe-third-party');
+    }
+  } catch {
+    // ignore malformed
   }
-  return variants;
+  return signals;
 }
 
 function collectMetaVariants(html: string, pageUrl: string): Variant[] {
@@ -237,7 +288,8 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
   const drm = detectHtmlDrm(input);
   const drmSignals = drm.strong;
   const drmHints = drm.weak;
-  const primary: Variant[] = [];
+  const primaryVideo: Variant[] = [];
+  const primaryAudio: Variant[] = [];
   const seen = new Set<string>();
   const addVariants = (variants: Variant[], target: Variant[]): void => {
     for (const v of variants) {
@@ -246,8 +298,17 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
       target.push(v);
     }
   };
-  addVariants(collectMetaVariants(input, pageUrl), primary);
-  addVariants(collectMediaTagVariants(input, pageUrl), primary);
+  const metaVariants = collectMetaVariants(input, pageUrl);
+  const metaVideo = metaVariants.filter((v) => v.kind !== 'audio');
+  const metaAudio = metaVariants.filter((v) => v.kind === 'audio');
+  const tags = collectMediaTagVariants(input, pageUrl);
+  addVariants(metaVideo, primaryVideo);
+  addVariants(tags.video, primaryVideo);
+  addVariants(metaAudio, primaryAudio);
+  addVariants(tags.audio, primaryAudio);
+  const hasVideoPrimary = primaryVideo.length > 0;
+  const primary: Variant[] = hasVideoPrimary ? primaryVideo : primaryAudio;
+  const iframeHosts = collectIframeHosts(input, pageUrl);
 
   const mediaUrls: string[] = [];
   const playlistUrls: string[] = [];
@@ -270,11 +331,18 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
 
   const candidates: Candidate[] = [];
   if (primary.length > 0) {
+    const primarySignals: string[] = [];
+    if (hasVideoPrimary && tags.video.length > 0) primarySignals.push('html-video-tag');
+    if (primary.some((v) => /^og:video|twitter:player:stream/i.test(v.note ?? ''))) primarySignals.push('og-video');
+    if (!hasVideoPrimary) {
+      primarySignals.length = 0;
+      if (tags.audio.length > 0 || primary.some((v) => v.kind === 'audio')) primarySignals.push('html-audio-tag');
+    }
     candidates.push({
       id: 'html-primary',
       source: 'html',
       engine: primary.some((v) => v.protocol === 'hls') ? 'hls' : primary.some((v) => v.protocol === 'dash') ? 'yt-dlp' : 'direct',
-      kind: primary.every((v) => v.kind === 'audio') ? 'audio' : 'video',
+      kind: hasVideoPrimary ? 'video' : 'audio',
       pageUrl,
       title,
       site,
@@ -284,8 +352,40 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
       context: { referer: pageUrl, session: 'analysis' },
       variants: primary,
       note: '页面 video/source/og:video',
+      mainSignals: primarySignals,
     });
     for (const v of primary) if (v.url) mediaUrls.push(v.url);
+  }
+
+  // Page has both a video and an audio tag: keep the audio streams as a separate, lower
+  // confidence candidate so they can be filtered as unrelated background music / MP3.
+  if (hasVideoPrimary && tags.audio.length > 0) {
+    const audioVariants: Variant[] = [];
+    const audioSeen = new Set<string>();
+    for (const v of tags.audio) {
+      if (!v.url || audioSeen.has(v.url)) continue;
+      audioSeen.add(v.url);
+      audioVariants.push(v);
+    }
+    if (audioVariants.length > 0) {
+      candidates.push({
+        id: 'html-audio-1',
+        source: 'html',
+        engine: 'direct',
+        kind: 'audio',
+        pageUrl,
+        title,
+        site,
+        drm: drmSignals.length > 0,
+        drmSignals,
+        confidence: 0.55,
+        context: { referer: pageUrl, session: 'analysis' },
+        variants: audioVariants,
+        note: '页面 audio 标签',
+        mainSignals: ['html-audio-tag'],
+      });
+      for (const v of audioVariants) if (v.url) mediaUrls.push(v.url);
+    }
   }
 
   // JSON-LD contentUrl → separate candidates
@@ -310,6 +410,7 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
       context: { referer: pageUrl, session: 'analysis' },
       variants,
       note: 'JSON-LD',
+      mainSignals: ['json-ld', ...(v.url ? embeddedSignals(v.url, pageUrl, iframeHosts) : [])],
     });
     if (v.url) mediaUrls.push(v.url);
     if (v.protocol === 'hls' || v.protocol === 'dash') if (v.url) playlistUrls.push(v.url);
@@ -337,6 +438,7 @@ export function parseHtmlPage(html: string, pageUrl: string): HtmlParseResult {
       context: { referer: pageUrl, session: 'analysis' },
       variants,
       note: '内联媒体配置',
+      mainSignals: ['inline-config', ...(v.url ? embeddedSignals(v.url, pageUrl, iframeHosts) : [])],
     });
     if (v.url) mediaUrls.push(v.url);
     if (v.protocol === 'hls' || v.protocol === 'dash') if (v.url) playlistUrls.push(v.url);

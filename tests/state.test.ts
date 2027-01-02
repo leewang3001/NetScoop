@@ -3,6 +3,7 @@ import {
   ALLOWED_TRANSITIONS,
   canTransition,
   isRedactedUrl,
+  normalizeLoadedJob,
   recoverJob,
   redactPersistedUrl,
   stripJobForPersistence,
@@ -143,6 +144,43 @@ describe('persistence stripping', () => {
     );
     expect(stripped.url).toBe('https://www.youtube.com/watch?v=xyz&token=REDACTED');
     expect(stripped.normalizedUrl).not.toContain('SECRET');
+  });
+
+  it('keeps the new scoop/main-media metadata through normalization and persistence stripping', () => {
+    const job = baseJob({
+      source: 'scoop',
+      scoop: true,
+      state: 'ready',
+      filteredCount: 2,
+      candidates: [
+        {
+          ...baseJob().candidates[0],
+          main: false,
+          mainSignals: ['json-ld'],
+          mainScore: 0.61,
+          filterReasons: ['ad-keyword'],
+        },
+      ],
+    });
+    const stripped = stripJobForPersistence(job);
+    expect(stripped.scoop).toBe(true);
+    expect(stripped.filteredCount).toBe(2);
+    expect(stripped.source).toBe('scoop');
+    const c = stripped.candidates[0];
+    expect(c.main).toBe(false);
+    expect(c.mainSignals).toEqual(['json-ld']);
+    expect(c.mainScore).toBe(0.61);
+    expect(c.filterReasons).toEqual(['ad-keyword']);
+    expect(c.variants[0].url).toBeUndefined();
+    // normalizeLoadedJob keeps the new job fields when loading jobs.json after a restart.
+    const loaded = normalizeLoadedJob(JSON.parse(JSON.stringify(stripped)) as Partial<Job>);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.scoop).toBe(true);
+    expect(loaded!.filteredCount).toBe(2);
+    // Older files without the fields normalize to undefined instead of failing.
+    const legacy = normalizeLoadedJob({ ...stripped, scoop: undefined, filteredCount: undefined } as Partial<Job>);
+    expect(legacy!.scoop).toBeUndefined();
+    expect(legacy!.filteredCount).toBeUndefined();
   });
 
   it('trims history to the configured limit, keeping the newest entries', () => {

@@ -5,6 +5,7 @@ import {
   BrowserWindow,
   clipboard,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -15,9 +16,19 @@ import {
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { IPC, type ChoosePayload, type IngestPayload, type LoginPayload } from '../shared/api';
+import { IPC, type ChoosePayload, type IngestPayload, type LoginPayload, type PendingAddPayload } from '../shared/api';
 import { errorMessage } from '../core/errors';
-import type { AppSnapshot, JobSource, OperationResult, Settings, SettingsPatch } from '../core/types';
+import { hotkeyConflictHint, hotkeyDisplayLabel, normalizeScoopHotkey } from '../core/hotkey';
+import type {
+  AppSnapshot,
+  JobSource,
+  OperationResult,
+  PendingSource,
+  ScoopHotkeyState,
+  ScoopResult,
+  Settings,
+  SettingsPatch,
+} from '../core/types';
 import { BrowserManager } from './browser';
 import { ClipboardMonitor } from './clipboard-monitor';
 import { DepsManager } from './deps';
@@ -48,6 +59,9 @@ if (!gotLock) {
   let cachedSettings: Settings | null = null;
   let shutdownComplete = false;
   let pushTimer: NodeJS.Timeout | null = null;
+  let log: Logger | null = null;
+  let scoopHotkeyState: ScoopHotkeyState = { accelerator: '', enabled: false, registered: false };
+  let registeredAccelerator: string | undefined;
 
   const showMainWindow = (): void => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -111,6 +125,95 @@ if (!gotLock) {
       const n = new Notification({ title: 'NetScoop 需要登录或验证', body: `${titleOf()}：可选地在应用内浏览器登录后重试` });
       n.on('click', showMainWindow);
       n.show();
+    }
+  };
+
+  const showScoopNotification = (title: string, body: string): void => {
+    try {
+      if (!Notification.isSupported()) return;
+      new Notification({ title, body }).show();
+    } catch {
+      /* notifications are best effort */
+    }
+  };
+
+  /**
+   * (Re)register the global scoop hotkey from the current settings. Called on startup, on
+   * settings changes (hotkey/accelerator or enabled flag) and before exit; failures are
+   * logged and surfaced in the UI (snapshot.scoopHotkey.error) + a notification.
+   */
+  const applyScoopHotkey = (settings?: Settings): void => {
+    if (registeredAccelerator) {
+      try {
+        globalShortcut.unregister(registeredAccelerator);
+      } catch {
+        /* ignore */
+      }
+      registeredAccelerator = undefined;
+    }
+    const current = settings ?? service?.getSnapshot().settings;
+    if (!current) return;
+    const raw = typeof current.scoopHotkey === 'string' ? current.scoopHotkey.trim() : '';
+    const normalized = normalizeScoopHotkey(raw);
+    if (!current.scoopHotkeyEnabled || !raw) {
+      scoopHotkeyState = { accelerator: raw, enabled: false, registered: false };
+      log?.info('扫货快捷键已禁用（未启用或未设置）');
+      schedulePush();
+      return;
+    }
+    if (!normalized) {
+      const error = `扫货快捷键无效：${raw}（示例：CommandOrControl+Alt+S），请在设置中修改或禁用`;
+      scoopHotkeyState = { accelerator: raw, enabled: true, registered: false, error };
+      log?.warn(error);
+      showScoopNotification('NetScoop 扫货快捷键', error);
+      schedulePush();
+      return;
+    }
+    const conflict = hotkeyConflictHint(normalized);
+    if (conflict) log?.warn(conflict);
+    let ok = false;
+    try {
+      ok = globalShortcut.register(normalized, () => {
+        void handleScoopHotkey();
+      });
+    } catch (err) {
+      log?.warn(`注册扫货快捷键异常：${errorMessage(err)}`);
+      ok = false;
+    }
+    if (!ok) {
+      const error = `扫货快捷键注册失败：${hotkeyDisplayLabel(normalized)} 可能已被其他程序占用，请在设置中修改或禁用`;
+      scoopHotkeyState = { accelerator: normalized, enabled: true, registered: false, error };
+      log?.warn(error);
+      showScoopNotification('NetScoop 扫货快捷键', error);
+    } else {
+      registeredAccelerator = normalized;
+      scoopHotkeyState = { accelerator: normalized, enabled: true, registered: true };
+      log?.info(`扫货快捷键已注册：${hotkeyDisplayLabel(normalized)}`);
+    }
+    schedulePush();
+  };
+
+  /**
+   * Global hotkey / "立即扫货" action: submit up to 20 pending URLs, start analysis + main
+   * media filtering + downloads, and ALWAYS give visible feedback (including empty lists).
+   */
+  const handleScoopHotkey = async (): Promise<ScoopResult> => {
+    const svc = service;
+    if (!svc) {
+      return { ok: false, message: '服务尚未就绪', submitted: 0, remaining: 0, jobIds: [], rejected: [] };
+    }
+    try {
+      const result = await svc.scoopPending();
+      schedulePush();
+      if (result.ok) log?.info(`扫货：${result.message}`);
+      else log?.warn(`扫货：${result.message}`);
+      showScoopNotification('NetScoop 扫货', result.message);
+      return result;
+    } catch (err) {
+      const message = `扫货失败：${errorMessage(err)}`;
+      log?.error(message);
+      showScoopNotification('NetScoop 扫货', message);
+      return { ok: false, message, submitted: 0, remaining: svc.getSnapshot().pendingCount, jobIds: [], rejected: [] };
     }
   };
 
@@ -232,6 +335,15 @@ if (!gotLock) {
     };
     const op = (fn: () => Promise<OperationResult>): Promise<OperationResult> =>
       fn().catch((err: unknown) => ({ ok: false, message: errorMessage(err) }));
+    const opScoop = (fn: () => Promise<ScoopResult>): Promise<ScoopResult> =>
+      fn().catch((err: unknown) => ({
+        ok: false,
+        message: `扫货失败：${errorMessage(err)}`,
+        submitted: 0,
+        remaining: service?.getSnapshot().pendingCount ?? 0,
+        jobIds: [],
+        rejected: [],
+      }));
 
     ipcMain.handle(IPC.getSnapshot, () => svc().getSnapshot());
     ipcMain.handle(IPC.ingest, async (_e, payload: IngestPayload) => {
@@ -329,6 +441,25 @@ if (!gotLock) {
         return err ? { ok: false, message: err } : { ok: true, message: '已打开工具目录' };
       }),
     );
+    ipcMain.handle(IPC.pendingAdd, async (_e, payload: PendingAddPayload) => {
+      const text = typeof payload?.text === 'string' ? payload.text : '';
+      const allowed: PendingSource[] = ['clipboard', 'manual', 'batch', 'scoop'];
+      const source: PendingSource = payload?.source && allowed.includes(payload.source) ? payload.source : 'manual';
+      const result = await svc().addPendingUrls(text, source);
+      schedulePush();
+      return result;
+    });
+    ipcMain.handle(IPC.pendingRemove, (_e, id: string) => {
+      const result = svc().removePending(String(id ?? ''));
+      schedulePush();
+      return result;
+    });
+    ipcMain.handle(IPC.pendingClear, () => {
+      const result = svc().clearPending();
+      schedulePush();
+      return result;
+    });
+    ipcMain.handle(IPC.scoop, () => opScoop(() => handleScoopHotkey()));
     ipcMain.handle(IPC.quitApp, () => {
       quitting = true;
       setImmediate(() => app.quit());
@@ -352,12 +483,27 @@ if (!gotLock) {
       } catch {
         /* best-effort */
       } finally {
+        try {
+          globalShortcut.unregisterAll();
+        } catch {
+          /* ignore */
+        }
+        registeredAccelerator = undefined;
+        scoopHotkeyState = { ...scoopHotkeyState, registered: false };
         shutdownComplete = true;
         tray?.destroy();
         tray = null;
         app.quit();
       }
     })();
+  });
+
+  app.on('will-quit', () => {
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      /* ignore */
+    }
   });
 
   app.on('window-all-closed', () => {
@@ -383,6 +529,7 @@ if (!gotLock) {
       Menu.setApplicationMenu(null);
 
       const logger = new Logger(dataDir);
+      log = logger;
       logger.info(`NetScoop ${app.getVersion()} 启动（data=${dataDir}）`);
 
       deps = new DepsManager({
@@ -414,6 +561,15 @@ if (!gotLock) {
         debounceMs: () => service?.getSnapshot().settings.clipboardDebounceMs ?? 250,
         onText: (text, info) => {
           if (!service) return;
+          // Default: clipboard URLs go to the pending scoop list (no immediate analysis or
+          // download). pendingListEnabled=false restores the legacy immediate-processing flow.
+          if (cachedSettings?.pendingListEnabled !== false) {
+            void service.addPendingUrls(text, 'clipboard', { fromClipboardSeq: info.seq }).then((r) => {
+              if (r.accepted > 0) schedulePush();
+              else if (r.message && !r.ok) logger.debug(`剪贴板内容未入待扫货列表：${r.message}`);
+            });
+            return;
+          }
           void service.ingestUrls(text, 'clipboard', { fromClipboardSeq: info.seq }).then((r) => {
             if (r.accepted > 0) schedulePush();
             else if (r.message && !r.ok) logger.debug(`剪贴板内容未入队：${r.message}`);
@@ -440,8 +596,12 @@ if (!gotLock) {
         homeDir,
         outputDirOverride: process.env.NETSCOOP_OUTPUT_DIR ? resolve(process.env.NETSCOOP_OUTPUT_DIR) : undefined,
         allowLoopback: process.env.NETSCOOP_ALLOW_LOOPBACK === '1',
+        getScoopHotkeyState: () => ({ ...scoopHotkeyState }),
         onSettingsChanged: async (next, prev) => {
           cachedSettings = next;
+          if (next.scoopHotkey !== prev.scoopHotkey || next.scoopHotkeyEnabled !== prev.scoopHotkeyEnabled) {
+            applyScoopHotkey(next);
+          }
           if (
             next.clipboardEnabled !== prev.clipboardEnabled ||
             next.clipboardConsent !== prev.clipboardConsent ||
@@ -459,6 +619,7 @@ if (!gotLock) {
       logger.setOnChange(schedulePush);
       await service.init();
       cachedSettings = service.getSnapshot().settings;
+      applyScoopHotkey(cachedSettings);
 
       registerIpc({ dataDir, binDir });
       createTray(iconPath);
@@ -499,6 +660,31 @@ if (!gotLock) {
             app.quit();
           }
         })().catch((err: unknown) => logger.error(`[selftest] 失败：${errorMessage(err)}`));
+      }
+
+      // E2E / diagnostics only: NETSCOOP_SELFTEST_PENDING feeds URLs into the pending scoop list.
+      // With NETSCOOP_SELFTEST_SCOOP=1 the scoop action (same code path as the global hotkey) is
+      // triggered; NETSCOOP_SELFTEST_QUIT=1 waits for all submitted jobs and quits.
+      const selftestPending = process.env.NETSCOOP_SELFTEST_PENDING;
+      if (selftestPending) {
+        void (async () => {
+          const added = await service!.addPendingUrls(selftestPending.replace(/,/g, '\n'), 'manual');
+          logger.info(`[selftest] 待扫货：${added.message}`);
+          if (process.env.NETSCOOP_SELFTEST_SCOOP === '1') {
+            const scooped = await handleScoopHotkey();
+            logger.info(`[selftest] 扫货：${scooped.message}`);
+            if (process.env.NETSCOOP_SELFTEST_QUIT === '1' && scooped.jobIds.length > 0) {
+              const started = Date.now();
+              while (Date.now() - started < 180_000) {
+                const jobs = scooped.jobIds.map((id) => service!.getSnapshot().jobs.find((j) => j.id === id));
+                if (jobs.every((j) => !j || ['completed', 'failed', 'canceled'].includes(j.state))) break;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+              }
+              logger.info('[selftest] 扫货任务结束');
+              app.quit();
+            }
+          }
+        })().catch((err: unknown) => logger.error(`[selftest] 待扫货失败：${errorMessage(err)}`));
       }
     })
     .catch((err: unknown) => {

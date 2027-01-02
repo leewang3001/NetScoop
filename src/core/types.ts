@@ -10,24 +10,34 @@ export interface LogEntry {
   message: string;
 }
 
-/** Quality policy. Default is `max` (highest available) per user revision m01843 (2). */
+/** Quality policy. Default is `max` (highest available MP4) per user revision m01843 / m02054. */
 export type QualityPreset = 'max' | '1080p' | '720p' | 'audio';
 
 export const QUALITY_PRESET_LABELS: Record<QualityPreset, string> = {
-  max: '最高可用（默认）',
+  max: '最高画质 MP4（默认）',
   '1080p': '最高 1080p',
   '720p': '最高 720p',
   audio: '仅音频',
 };
+
+/** Container preference: `mp4` picks the best MP4 variant and only falls back when none exists. */
+export type ContainerPreference = 'mp4' | 'any';
 
 export interface Settings {
   schemaVersion: number;
   outputDir: string;
   namingTemplate: string;
   qualityPreset: QualityPreset;
+  /** Default 'mp4': prefer the best MP4 variant even when a higher-resolution WebM/MKV exists. */
+  containerPreference: ContainerPreference;
   /** First-run consent: clipboard monitoring is OFF until the user agrees. */
   clipboardConsent: boolean;
   clipboardEnabled: boolean;
+  /** Default true: clipboard URLs append to the pending scoop list instead of analyzing immediately. */
+  pendingListEnabled: boolean;
+  showAllMedia: boolean;
+  scoopHotkeyEnabled: boolean;
+  scoopHotkey: string;
   clipboardIntervalMs: number;
   clipboardDebounceMs: number;
   autoDownload: boolean;
@@ -64,7 +74,7 @@ export type JobState =
   | 'failed'
   | 'canceled';
 
-export type JobSource = 'clipboard' | 'manual' | 'batch' | 'e2e';
+export type JobSource = 'clipboard' | 'manual' | 'batch' | 'scoop' | 'e2e';
 
 export type CandidateSource = 'direct' | 'manifest' | 'yt-dlp' | 'html' | 'browser' | 'extension';
 
@@ -148,6 +158,12 @@ export interface Candidate {
   variants: Variant[];
   playlist?: PlaylistInfo;
   note?: string;
+  /** Multi-signal main-media classification (see docs/MAIN_MEDIA_FILTERING.md). */
+  mainSignals?: string[];
+  /** Default true. False = filtered as ad/promo/recommended/embedded/unrelated audio. */
+  main?: boolean;
+  mainScore?: number;
+  filterReasons?: string[];
 }
 
 export interface JobError {
@@ -192,6 +208,10 @@ export interface Job {
   browserUsed?: boolean;
   fromClipboardSeq?: number;
   force?: boolean;
+  /** Number of non-main candidates hidden from the default view. */
+  filteredCount?: number;
+  /** True when submitted by the explicit scoop action (auto-downloads even if autoDownload is off). */
+  scoop?: boolean;
 }
 
 export interface HistoryEntry {
@@ -232,6 +252,41 @@ export interface AppSnapshot {
   clipboardActive: boolean;
   clipboardWatcher: 'clipwatch' | 'electron-poll' | 'off';
   queuedCount: number;
+  pending: PendingItem[];
+  pendingCount: number;
+  scoopHotkey: ScoopHotkeyState;
+  lastScoop?: ScoopFeedback;
+}
+
+export type PendingSource = 'clipboard' | 'manual' | 'batch' | 'scoop';
+
+export interface PendingItem {
+  id: string;
+  url: string;
+  normalizedUrl: string;
+  addedAt: number;
+  source: PendingSource;
+  fromClipboardSeq?: number;
+}
+
+export interface ScoopHotkeyState {
+  accelerator: string;
+  enabled: boolean;
+  registered: boolean;
+  error?: string;
+}
+
+export interface ScoopFeedback {
+  at: number;
+  ok: boolean;
+  message: string;
+}
+
+export interface ScoopResult extends OperationResult {
+  submitted: number;
+  remaining: number;
+  jobIds: string[];
+  rejected: Array<{ url: string; reason: string }>;
 }
 
 export interface ToolStatus {
@@ -259,6 +314,11 @@ export interface SettingsPatch {
   outputDir?: string;
   namingTemplate?: string;
   qualityPreset?: QualityPreset;
+  containerPreference?: ContainerPreference;
+  pendingListEnabled?: boolean;
+  showAllMedia?: boolean;
+  scoopHotkeyEnabled?: boolean;
+  scoopHotkey?: string;
   clipboardEnabled?: boolean;
   clipboardConsent?: boolean;
   clipboardIntervalMs?: number;

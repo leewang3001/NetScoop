@@ -167,6 +167,41 @@ beforeAll(async () => {
       htmlPage(res, `<!doctype html><html><head><title>Song Page</title></head><body><audio src="/song.m4a"></audio></body></html>`);
       return;
     }
+    if (p === '/main-ad.html') {
+      htmlPage(
+        res,
+        `<!doctype html><html><head><title>Main Ad Page</title></head><body><video src="/a.mp4"></video>
+<audio src="/song.m4a"></audio>
+<iframe src="https://ads.example.net/embed/frame.html"></iframe>
+<script>window.cfg = {"ad":"https://ads.example.net/preroll.mp4","sidebar":"/recommended/sidebar.mp4"};</script></body></html>`,
+      );
+      return;
+    }
+    if (p === '/mp4-priority.html') {
+      htmlPage(
+        res,
+        `<!doctype html><html><head><title>MP4 Priority Page</title></head><body><video controls>
+<source src="/media/clip-1080.webm" type="video/webm">
+<source src="/media/clip-720.mp4" type="video/mp4">
+</video></body></html>`,
+      );
+      return;
+    }
+    if (p === '/no-mp4.html') {
+      htmlPage(
+        res,
+        `<!doctype html><html><head><title>No MP4 Page</title></head><body><video controls>
+<source src="/media/clip-1080.webm" type="video/webm">
+</video></body></html>`,
+      );
+      return;
+    }
+    if (p === '/media/clip-720.mp4' || p === '/media/clip-1080.webm') {
+      // Both fixture URLs serve the same MP4 payload; only one is ever downloaded, and the
+      // selection assertions are about which URL/container NetScoop chose, not the codec.
+      sendRange(req, res, sampleMp4, p.endsWith('.webm') ? 'video/webm' : 'video/mp4');
+      return;
+    }
     if (p === '/hls.html') {
       htmlPage(res, `<!doctype html><html><head><title>HLS Page</title></head><body><video src="/hls/master.m3u8"></video></body></html>`);
       return;
@@ -697,4 +732,219 @@ describe.skipIf(!toolsAvailable)('offline e2e: service pipeline with real ffmpeg
     await h2.svc.shutdown();
     rmSync(root, { recursive: true, force: true });
   }, 90_000);
+
+  it('pending scoop list: clipboard URLs wait in the list, the explicit scoop auto-downloads even with autoDownload=false and clears consumed items', async () => {
+    const h = await newHarness();
+    await h.svc.updateSettings({ autoDownload: false });
+    // Empty list scoop: visible feedback, no job created.
+    const empty = await h.svc.scoopPending();
+    expect(empty.ok).toBe(false);
+    expect(empty.submitted).toBe(0);
+    expect(empty.jobIds).toEqual([]);
+    expect(empty.message).toContain('待扫货列表为空');
+    expect(h.svc.getSnapshot().jobs).toHaveLength(0);
+    expect(h.svc.getSnapshot().lastScoop?.ok).toBe(false);
+
+    const added = await h.svc.addPendingUrls(`${base}/page.html`, 'clipboard', { fromClipboardSeq: 1 });
+    expect(added.ok).toBe(true);
+    expect(added.accepted).toBe(1);
+    expect(added.message).toContain('已加入待扫货列表 1 个');
+    let snap = h.svc.getSnapshot();
+    expect(snap.pendingCount).toBe(1);
+    expect(snap.pending[0].source).toBe('clipboard');
+    expect(snap.pending[0].fromClipboardSeq).toBe(1);
+    // Nothing is analysed/downloaded until the scoop is explicit.
+    expect(snap.jobs).toHaveLength(0);
+
+    // A second copy adds to the same list without creating a job.
+    const addedAgain = await h.svc.addPendingUrls(`${base}/page.html`, 'clipboard', { fromClipboardSeq: 2 });
+    expect(addedAgain.accepted).toBe(0);
+    expect(addedAgain.message).toContain('已在待扫货列表中');
+    expect(h.svc.getSnapshot().pendingCount).toBe(1);
+    expect(h.svc.getSnapshot().jobs).toHaveLength(0);
+    const scoop = await h.svc.scoopPending();
+    expect(scoop.ok).toBe(true);
+    expect(scoop.submitted).toBe(1);
+    expect(scoop.remaining).toBe(0);
+    expect(scoop.message).toContain('扫货：已提交 1 个任务');
+    snap = h.svc.getSnapshot();
+    expect(snap.pendingCount).toBe(0);
+    expect(snap.lastScoop?.ok).toBe(true);
+    await h.svc.waitForIdle(30_000);
+    const job = jobOf(h.svc, scoop.jobIds[0]);
+    expect(job.source).toBe('scoop');
+    expect(job.scoop).toBe(true);
+    expect(job.state).toBe('completed');
+    expect(job.outputPath).toBeTruthy();
+    expect(existsSync(job.outputPath!)).toBe(true);
+    expect(job.outputPath!.endsWith('.mp4')).toBe(true);
+    expect(h.svc.getSnapshot().settings.autoDownload).toBe(false);
+    await h.svc.shutdown();
+    rmSync(h.root, { recursive: true, force: true });
+  }, 90_000);
+
+  it('pending scoop list persists across restart with redacted URLs, rejects replayed sensitive items and still serves newer items', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'netscoop-svc-'));
+    const dataDir = join(root, 'data');
+    const outDir = join(root, 'out');
+    const h1 = makeHarness(dataDir, outDir);
+    await h1.svc.init();
+    const added = await h1.svc.addPendingUrls(`${base}/page.html?token=SECRETPENDING&v=keep1`, 'manual');
+    expect(added.accepted).toBe(1);
+    expect(h1.svc.getSnapshot().pendingCount).toBe(1);
+    // Display snapshot is redacted, but the in-memory list can still be scooped before restart.
+    expect(h1.svc.getSnapshot().pending[0].url).not.toContain('SECRETPENDING');
+    expect(h1.svc.getSnapshot().pending[0].url).toContain('token=REDACTED');
+    await h1.svc.shutdown();
+    const pendingJson = readFileSync(join(dataDir, 'pending.json'), 'utf8');
+    expect(pendingJson).not.toContain('SECRETPENDING');
+    expect(pendingJson).toContain('token=REDACTED');
+    expect(pendingJson).toContain('v=keep1');
+
+    const h2 = makeHarness(dataDir, outDir);
+    await h2.svc.init();
+    await h2.svc.waitForIdle(10_000);
+    const snap = h2.svc.getSnapshot();
+    expect(snap.pendingCount).toBe(1);
+    expect(snap.pending[0].url).toContain('token=REDACTED');
+
+    // A redacted item is consumed with a visible rejection instead of replaying the redacted URL.
+    const rejected = await h2.svc.scoopPending();
+    expect(rejected.ok).toBe(false);
+    expect(rejected.submitted).toBe(0);
+    expect(rejected.rejected[0]?.reason).toContain('敏感参数');
+    expect(rejected.message).toContain('扫货未提交任何任务');
+    expect(h2.svc.getSnapshot().pendingCount).toBe(0);
+    expect(h2.svc.getSnapshot().jobs).toHaveLength(0);
+
+    // New copies after the scoop land in a fresh list and download normally.
+    const addedNew = await h2.svc.addPendingUrls(`${base}/page.html?token=SECRETNEW&v=keep2`, 'clipboard', { fromClipboardSeq: 5 });
+    expect(addedNew.accepted).toBe(1);
+    expect(h2.svc.getSnapshot().pendingCount).toBe(1);
+    // Scoop before restart uses the live (unredacted) URL.
+    const live = await h2.svc.scoopPending();
+    expect(live.ok).toBe(true);
+    expect(live.submitted).toBe(1);
+    await h2.svc.waitForIdle(30_000);
+    const job = jobOf(h2.svc, live.jobIds[0]);
+    expect(job.state).toBe('completed');
+    // Snapshots redact sensitive query params; the scoop itself used the live in-memory URL.
+    expect(job.url).not.toContain('SECRETNEW');
+    expect(job.outputPath).toBeTruthy();
+    expect(existsSync(job.outputPath!)).toBe(true);
+    expect(h2.svc.getSnapshot().pendingCount).toBe(0);
+    await h2.svc.shutdown();
+    rmSync(root, { recursive: true, force: true });
+  }, 90_000);
+
+  it('pending scoop list: 25 pending URLs submit 20 in the first scoop and keep 5 for the next one', async () => {
+    const h = await newHarness();
+    await h.svc.updateSettings({ autoDownload: false, embedBrowserFallback: false });
+    const urls = Array.from({ length: 25 }, (_, i) => `${base}/missing-${i + 1}.mp4`);
+    const added = await h.svc.addPendingUrls(urls.join('\n'), 'batch');
+    expect(added.accepted).toBe(25);
+    expect(added.message).toContain('25 个');
+    expect(h.svc.getSnapshot().pendingCount).toBe(25);
+    const first = await h.svc.scoopPending();
+    expect(first.submitted).toBe(20);
+    expect(first.remaining).toBe(5);
+    expect(first.jobIds).toHaveLength(20);
+    expect(first.message).toContain('扫货：已提交 20 个任务');
+    expect(first.message).toContain('剩余 5 个');
+    expect(h.svc.getSnapshot().pendingCount).toBe(5);
+    // The jobs really exist and start analysis (one failing item never blocks the rest).
+    expect(h.svc.getSnapshot().jobs.filter((j) => first.jobIds.includes(j.id))).toHaveLength(20);
+    const second = await h.svc.scoopPending();
+    expect(second.submitted).toBe(5);
+    expect(second.remaining).toBe(0);
+    expect(h.svc.getSnapshot().pendingCount).toBe(0);
+    await h.svc.shutdown();
+    rmSync(h.root, { recursive: true, force: true });
+  }, 90_000);
+
+  it('main-media filtering end-to-end: only the page video is auto-downloaded; ad/iframe/audio candidates stay visible but filtered', async () => {
+    const h = await newHarness();
+    await h.svc.updateSettings({ autoDownload: false });
+    const ingest = await h.svc.ingestUrls(`${base}/main-ad.html`, 'manual');
+    const jobId = ingest.jobIds[0];
+    await h.svc.waitForIdle(30_000);
+    const job = jobOf(h.svc, jobId);
+    expect(job.error).toBeUndefined();
+    expect(job.state).toBe('ready');
+    const primary = job.candidates.find((c) => c.id === 'html-primary')!;
+    expect(primary.main).toBe(true);
+    expect(job.selectedCandidateId).toBe('html-primary');
+    expect(job.selectedVariantId).toBe(primary.variants[0].id);
+    const filtered = job.candidates.filter((c) => c.main === false);
+    expect(filtered.length).toBeGreaterThanOrEqual(2);
+    expect(job.filteredCount).toBe(filtered.length);
+    expect(filtered.some((c) => c.id === 'html-audio-1' && c.filterReasons?.includes('unrelated-audio'))).toBe(true);
+    expect(filtered.some((c) => c.filterReasons?.includes('ad-keyword') || c.filterReasons?.includes('ad-host') || c.filterReasons?.includes('iframe-ad'))).toBe(true);
+    expect(job.notice ?? '').toContain('已过滤');
+    expect(job.notice ?? '').toContain('显示全部媒体');
+    // Filtered candidates are not deleted: they can be manually chosen via "显示全部媒体" even
+    // while the job is in a selectable state (autoDownload off keeps it at 'ready').
+    const adCandidate = filtered.find((c) => c.id.startsWith('html-inline-')) ?? filtered[0];
+    const chosen = await h.svc.choose(jobId, adCandidate.id, adCandidate.variants[0].id);
+    expect(chosen.ok).toBe(true);
+    let after = jobOf(h.svc, jobId);
+    expect(after.selectedCandidateId).toBe(adCandidate.id);
+    expect(after.autoSelected).toBe(false);
+    // Selecting the main candidate again and starting the job downloads the main video only.
+    const back = await h.svc.choose(jobId, 'html-primary', primary.variants[0].id);
+    expect(back.ok).toBe(true);
+    const started = await h.svc.startJob(jobId);
+    expect(started.ok).toBe(true);
+    await h.svc.waitForIdle(30_000);
+    after = jobOf(h.svc, jobId);
+    expect(after.state).toBe('completed');
+    expect(after.outputPath!.endsWith('.mp4')).toBe(true);
+    expect(after.selectedCandidateId).toBe('html-primary');
+
+    // With autoDownload on, the same page auto-downloads the main video and picks it.
+    await h.svc.updateSettings({ autoDownload: true });
+    const autoIngest = await h.svc.ingestUrls(`${base}/main-ad.html`, 'manual');
+    await h.svc.waitForIdle(30_000);
+    const autoJob = jobOf(h.svc, autoIngest.jobIds[0]);
+    expect(autoJob.state).toBe('completed');
+    expect(autoJob.selectedCandidateId).toBe('html-primary');
+    expect(autoJob.outputPath!.endsWith('.mp4')).toBe(true);
+    await h.svc.shutdown();
+    rmSync(h.root, { recursive: true, force: true });
+  }, 90_000);
+
+  it('MP4-first selection end-to-end: picks the 720p MP4 over a 1080p WebM source, and falls back with a note when no MP4 exists', async () => {
+    const h = await newHarness();
+    await h.svc.updateSettings({ autoDownload: false });
+    const mp4Ingest = await h.svc.ingestUrls(`${base}/mp4-priority.html`, 'manual');
+    await h.svc.waitForIdle(30_000);
+    const mp4Job = jobOf(h.svc, mp4Ingest.jobIds[0]);
+    const mp4Primary = mp4Job.candidates.find((c) => c.id === 'html-primary')!;
+    // Candidate media URLs are stripped from snapshots; the selected variant must be the MP4
+    // source (html-2) and never the higher-resolution WebM source (html-1).
+    expect(mp4Job.state).toBe('ready');
+    expect(mp4Job.selectedCandidateId).toBe('html-primary');
+    expect(mp4Job.selectedVariantId).toBe('html-2');
+    const selected = mp4Primary.variants.find((v) => v.id === mp4Job.selectedVariantId)!;
+    expect(selected.ext).toBe('mp4');
+    expect(mp4Job.notice ?? '').not.toContain('没有可用的 MP4 变体');
+    // Starting the job downloads the MP4 variant (not the 1080p WebM).
+    const started = await h.svc.startJob(mp4Ingest.jobIds[0]);
+    expect(started.ok).toBe(true);
+    await h.svc.waitForIdle(30_000);
+    expect(jobOf(h.svc, mp4Ingest.jobIds[0]).state).toBe('completed');
+
+    const noMp4Ingest = await h.svc.ingestUrls(`${base}/no-mp4.html`, 'manual');
+    await h.svc.waitForIdle(30_000);
+    const noMp4Job = jobOf(h.svc, noMp4Ingest.jobIds[0]);
+    const noMp4Primary = noMp4Job.candidates.find((c) => c.id === 'html-primary')!;
+    const fallback = noMp4Primary.variants.find((v) => v.id === noMp4Job.selectedVariantId)!;
+    // Only the 1080p WebM source exists (html-1); it is selected as the fallback.
+    expect(noMp4Job.selectedVariantId).toBe('html-1');
+    expect(fallback.ext).toBe('webm');
+    expect(noMp4Job.notice ?? '').toContain('没有可用的 MP4 变体');
+    expect(noMp4Job.notice ?? '').toContain('回退');
+    await h.svc.shutdown();
+    rmSync(h.root, { recursive: true, force: true });
+  }, 120_000);
 });

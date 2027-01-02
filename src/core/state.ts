@@ -213,5 +213,7 @@ export function normalizeLoadedJob(raw: Partial<Job>): Job | null {
     browserUsed: raw.browserUsed,
     fromClipboardSeq: raw.fromClipboardSeq,
     force: raw.force,
+    filteredCount: typeof raw.filteredCount === 'number' ? raw.filteredCount : undefined,
+    scoop: raw.scoop === true ? true : undefined,
   };
 }

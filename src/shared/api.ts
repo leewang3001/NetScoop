@@ -1,5 +1,5 @@
 // IPC contract shared by main, preload and renderer. Pure types/constants — no Electron imports.
-import type { AppSnapshot, IngestResult, JobSource, OperationResult, SettingsPatch } from '../core/types';
+import type { AppSnapshot, IngestResult, JobSource, OperationResult, PendingSource, ScoopResult, SettingsPatch } from '../core/types';
 
 export const IPC = {
   getSnapshot: 'netscoop:get-snapshot',
@@ -25,7 +25,16 @@ export const IPC = {
   openDataDir: 'netscoop:open-data-dir',
   openBinDir: 'netscoop:open-bin-dir',
   quitApp: 'netscoop:quit-app',
+  pendingAdd: 'netscoop:pending-add',
+  pendingRemove: 'netscoop:pending-remove',
+  pendingClear: 'netscoop:pending-clear',
+  scoop: 'netscoop:scoop',
 } as const;
+
+export interface PendingAddPayload {
+  text: string;
+  source?: PendingSource;
+}
 
 export interface IngestPayload {
   text: string;
@@ -74,4 +83,8 @@ export interface NetScoopApi {
   openDataDir(): Promise<OperationResult>;
   openBinDir(): Promise<OperationResult>;
   quitApp(): Promise<OperationResult>;
+  addPending(payload: PendingAddPayload): Promise<IngestResult>;
+  removePending(id: string): Promise<OperationResult>;
+  clearPending(): Promise<OperationResult>;
+  scoopPending(): Promise<ScoopResult>;
 }

@@ -90,7 +90,9 @@ export function extractUrls(text: string, maxUrls = MAX_BATCH_URLS): { entries: 
     seen.add(normalized);
     all.push({ url, normalized });
   }
-  const limit = Math.max(1, Math.min(MAX_BATCH_URLS, Math.floor(maxUrls) || MAX_BATCH_URLS));
+  // Callers that need the per-batch 20 URL cap (ingestUrls) clamp the value themselves; the
+  // pending scoop list passes a larger explicit limit so URLs beyond one batch are kept there.
+  const limit = Math.max(1, Math.floor(maxUrls) || MAX_BATCH_URLS);
   if (all.length <= limit) return { entries: all, truncated: 0 };
   return { entries: all.slice(0, limit), truncated: all.length - limit };
 }

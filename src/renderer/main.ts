@@ -1,8 +1,20 @@
 import './style.css';
 import type { NetScoopApi } from '../shared/api';
-import type { AppSnapshot, Candidate, HistoryEntry, Job, JobSource, JobState, OperationResult, Settings, SettingsPatch } from '../core/types';
+import type {
+  AppSnapshot,
+  Candidate,
+  HistoryEntry,
+  Job,
+  JobSource,
+  JobState,
+  OperationResult,
+  PendingSource,
+  Settings,
+  SettingsPatch,
+} from '../core/types';
 import { QUALITY_PRESET_LABELS } from '../core/types';
 import { candidateSourceLabel, variantLabel } from '../core/candidates';
+import { DEFAULT_SCOOP_HOTKEY, hotkeyDisplayLabel } from '../core/hotkey';
 
 declare global {
   interface Window {
@@ -17,6 +29,7 @@ type Tab = 'jobs' | 'history' | 'settings' | 'logs';
 let snapshot: AppSnapshot | null = null;
 let tab: Tab = 'jobs';
 let lastSettingsJson = '';
+let lastScoopAt = -1;
 let toastTimer: number | undefined;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -123,6 +136,15 @@ function renderStatus(s: AppSnapshot): void {
     pills.push(`<span class="pill" title="剪贴板监听默认关闭；在设置中同意并开启">剪贴板监听 关</span>`);
   }
   pills.push(`<span class="pill">画质 ${esc(QUALITY_PRESET_LABELS[s.settings.qualityPreset])}</span>`);
+  pills.push(`<span class="pill">容器 ${s.settings.containerPreference === 'mp4' ? 'MP4 优先' : '不限'}</span>`);
+  pills.push(`<span class="pill ${s.pendingCount > 0 ? 'on' : ''}" title="待扫货列表中的链接数">待扫货 ${s.pendingCount}</span>`);
+  if (!s.scoopHotkey.enabled) {
+    pills.push(`<span class="pill" title="在设置中启用并设置扫货快捷键">扫货快捷键 关</span>`);
+  } else if (s.scoopHotkey.registered) {
+    pills.push(`<span class="pill on" title="全局快捷键 ${esc(s.scoopHotkey.accelerator)}">扫货快捷键 ${esc(hotkeyDisplayLabel(s.scoopHotkey.accelerator))}</span>`);
+  } else {
+    pills.push(`<span class="pill warn" title="${esc(s.scoopHotkey.error ?? '快捷键未注册')}">扫货快捷键 未注册</span>`);
+  }
   pills.push(`<span class="pill ${s.settings.autoDownload ? 'on' : ''}">自动下载 ${s.settings.autoDownload ? '开' : '关'}</span>`);
   const missing: string[] = [];
   if (!s.tools.ytdlp.ok) missing.push('yt-dlp');
@@ -137,12 +159,54 @@ function renderStatus(s: AppSnapshot): void {
   $('status-bar').innerHTML = pills.join('');
 }
 
+// ------------------------------------------------------------------ pending list
+
+const PENDING_SOURCE_LABELS: Record<PendingSource, string> = {
+  clipboard: '剪贴板',
+  manual: '手动',
+  batch: '批量',
+  scoop: '扫货',
+};
+
+function hotkeyStatusText(s: AppSnapshot): string {
+  const hk = s.scoopHotkey;
+  if (!hk.enabled) return '已禁用（在设置中勾选“启用全局扫货快捷键”并填写快捷键即可启用）';
+  if (hk.registered) return `已注册：${hotkeyDisplayLabel(hk.accelerator)}（窗口聚焦/失焦/隐藏到托盘均可触发）`;
+  return `未注册：${hk.error ?? '等待注册'}`;
+}
+
+function renderPending(s: AppSnapshot): void {
+  $('pending-count').textContent = String(s.pendingCount);
+  const hkEl = $('pending-hotkey');
+  hkEl.textContent = s.scoopHotkey.enabled
+    ? s.scoopHotkey.registered
+      ? `快捷键：${hotkeyDisplayLabel(s.scoopHotkey.accelerator)}`
+      : `快捷键未注册${s.scoopHotkey.error ? `：${s.scoopHotkey.error}` : ''}`
+    : '快捷键已禁用';
+  hkEl.className = `hint${s.scoopHotkey.enabled && !s.scoopHotkey.registered ? ' warn' : ''}`;
+  const list = $('pending-list');
+  if (s.pending.length === 0) {
+    list.innerHTML =
+      '<div class="muted">待扫货列表为空。开启剪贴板监听后复制的链接会先进入这里，也可以在上方输入框粘贴多个链接后点击“加入待扫货”。</div>';
+    return;
+  }
+  const shown = s.pending.slice(0, 200);
+  const rows = shown
+    .map(
+      (p) =>
+        `<div class="pending-row"><span class="badge">${esc(PENDING_SOURCE_LABELS[p.source] ?? p.source)}</span><span class="pending-url" title="${esc(p.url)}">${esc(p.url)}</span><span class="muted mono">${esc(formatTime(p.addedAt, true))}</span><button class="btn small" data-action="pending-remove" data-id="${esc(p.id)}">移除</button></div>`,
+    )
+    .join('');
+  const more = s.pending.length > shown.length ? `<div class="muted">仅显示前 ${shown.length} 条（共 ${s.pending.length} 条）；扫货仍按添加顺序提交最早加入的链接。</div>` : '';
+  list.innerHTML = `${rows}${more}<div class="muted">扫货每次最多提交 ${Math.min(20, s.settings.maxBatchUrls)} 个（当前设置单批上限 ${s.settings.maxBatchUrls}），其余留待下次。</div>`;
+}
+
 // ------------------------------------------------------------------ jobs
 
 function renderJobs(s: AppSnapshot): void {
   const panel = $('panel-jobs');
   if (s.jobs.length === 0) {
-    panel.innerHTML = `<div class="empty"><strong>还没有任务</strong>复制一个媒体页面链接或粘贴到上方输入框，NetScoop 会自动分析并下载。遇到多个候选时在这里选择要保存的媒体；不强制登录。</div>`;
+    panel.innerHTML = `<div class="empty"><strong>还没有任务</strong>复制一个媒体页面链接或粘贴到上方输入框，NetScoop 会自动分析并下载；也可以先加入待扫货列表再按快捷键批量扫货。默认只处理页面主视频，广告/推荐/无关音频会被过滤（可在设置中“显示全部媒体”）。遇到多个候选时在这里选择要保存的媒体；不强制登录。</div>`;
     return;
   }
   panel.innerHTML = s.jobs.map((j) => renderJob(j)).join('');
@@ -151,7 +215,7 @@ function renderJobs(s: AppSnapshot): void {
 function renderJob(job: Job): string {
   const state = job.state;
   const id = esc(job.id);
-  const sourceLabel: Record<JobSource, string> = { clipboard: '剪贴板', manual: '手动', batch: '批量', e2e: '测试' };
+  const sourceLabel: Record<JobSource, string> = { clipboard: '剪贴板', manual: '手动', batch: '批量', scoop: '扫货', e2e: '测试' };
   const title = job.title || job.candidates.find((c) => c.title)?.title || '';
   const parts: string[] = [];
 
@@ -191,8 +255,21 @@ function renderJob(job: Job): string {
   const showCandidates = job.candidates.length > 0 && ['needs_choice', 'ready', 'needs_login', 'needs_playback', 'failed'].includes(state);
   if (showCandidates) {
     const heading = job.needsChoiceReason || '候选媒体与格式（点击某个格式即可选择）';
+    const showAllMedia = snapshot?.settings.showAllMedia === true;
+    const visible = showAllMedia ? job.candidates : job.candidates.filter((c) => c.main !== false);
+    const hiddenCount = job.candidates.length - visible.length;
     parts.push(`<div class="candidates"><div class="candidates-title">${esc(heading)}</div>`);
-    for (const c of job.candidates) parts.push(renderCandidate(job, c));
+    if (hiddenCount > 0) {
+      parts.push(
+        `<div class="cand-filter-row"><span class="cand-note">已过滤 ${hiddenCount} 个疑似广告/推荐/无关媒体（主视频识别${job.filteredCount != null ? `，本次共过滤 ${job.filteredCount} 个` : ''}）。</span><button class="btn small" data-action="toggle-show-all">${showAllMedia ? '仅显示主媒体' : `显示全部媒体（含 ${hiddenCount} 个被过滤项）`}</button></div>`,
+      );
+    }
+    if (visible.length === 0) {
+      parts.push(
+        '<div class="cand-note">未找到高置信度的主媒体（其余候选均被判定为广告/推荐/无关音频），因此不会自动下载。请点击上方“显示全部媒体”查看并手动选择需要的候选。</div>',
+      );
+    }
+    for (const c of visible) parts.push(renderCandidate(job, c));
     parts.push('</div>');
   }
 
@@ -229,11 +306,19 @@ function renderCandidate(job: Job, c: Candidate): string {
   const id = esc(job.id);
   const drm = c.drm || (c.variants.length > 0 && c.variants.every((v) => v.drm));
   const isPlaylist = c.kind === 'playlist' || !!c.playlist;
+  const filtered = c.main === false && !isPlaylist;
   const parts: string[] = [];
-  parts.push(`<div class="cand${drm ? ' drm' : ''}">`);
+  parts.push(`<div class="cand${drm ? ' drm' : ''}${filtered ? ' filtered' : ''}">`);
   parts.push(
-    `<div class="cand-head"><span class="cand-source">${esc(candidateSourceLabel(c.source))}</span>${c.title ? `<span class="cand-meta">${esc(c.title)}</span>` : ''}<span class="cand-meta">置信度 ${Math.round((c.confidence ?? 0) * 100)}%</span><span class="cand-meta">引擎 ${esc(c.engine)}</span>${drm ? '<span class="badge drm">DRM 保护 · 已拒绝</span>' : ''}${isPlaylist ? '<span class="badge">播放列表 · 只读</span>' : ''}</div>`,
+    `<div class="cand-head"><span class="cand-source">${esc(candidateSourceLabel(c.source))}</span>${c.title ? `<span class="cand-meta">${esc(c.title)}</span>` : ''}<span class="cand-meta">置信度 ${Math.round((c.confidence ?? 0) * 100)}%</span><span class="cand-meta">引擎 ${esc(c.engine)}</span>${filtered ? '<span class="badge filtered">已过滤（非主媒体）</span>' : ''}${drm ? '<span class="badge drm">DRM 保护 · 已拒绝</span>' : ''}${isPlaylist ? '<span class="badge">播放列表 · 只读</span>' : ''}</div>`,
   );
+  if (filtered) {
+    const reasons = (c.filterReasons ?? []).length > 0 ? c.filterReasons!.join('、') : '非主媒体';
+    const score = c.mainScore != null ? ` · 主媒体评分 ${c.mainScore.toFixed(2)}` : '';
+    parts.push(
+      `<div class="cand-note">主媒体过滤原因：${esc(reasons)}${esc(score)}。默认不自动下载；如确认需要，可手动选择下方格式。</div>`,
+    );
+  }
   if (drm) {
     const signals = c.drmSignals.length > 0 ? c.drmSignals.join(', ') : 'DRM 信号';
     parts.push(`<div class="cand-note">检测到 DRM（${esc(signals)}）：网兜不会绕过 DRM、付费墙、验证码或访问控制。</div>`);
@@ -349,18 +434,38 @@ function renderSettings(s: AppSnapshot, force: boolean): void {
     </section>
 
     <section class="section">
-      <h2>画质</h2>
-      <div class="section-desc">默认最高可用（不设 1080p 上限）。同质量优先 MP4 / H.264 / AAC。不转码，仅 CPU 流复制（-c copy）重封装/合并。</div>
+      <h2>画质与容器</h2>
+      <div class="section-desc">默认策略为最高画质 MP4：存在可用 MP4 变体时只在 MP4 中选择最高画质（分辨率 → 编码 → 码率），不会因为存在更高分辨率的 WebM/MKV 等非 MP4 而改选非 MP4；没有任何 MP4 时回退到最佳可用格式并在任务中提示。不转码，仅 CPU 流复制（-c copy）重封装/合并。</div>
       <div class="form-grid">
         <div class="field"><label for="set-qualityPreset">画质策略</label><select id="set-qualityPreset" data-setting="qualityPreset">${qualityOptions}</select>
           <span class="field-hint">仅影响自动选择与可选格式限制；多候选时仍可手动选择。</span>
+        </div>
+        <div class="field"><label for="set-containerPreference">容器偏好</label><select id="set-containerPreference" data-setting="containerPreference">
+          <option value="mp4"${set.containerPreference === 'mp4' ? ' selected' : ''}>MP4 优先（默认：存在 MP4 时只用 MP4）</option>
+          <option value="any"${set.containerPreference === 'any' ? ' selected' : ''}>不限容器（最高画质优先，旧行为）</option>
+        </select>
+          <span class="field-hint">仅影响自动选择；手动选择格式不受容器偏好限制。</span>
         </div>
       </div>
     </section>
 
     <section class="section">
+      <h2>待扫货与快捷键</h2>
+      <div class="section-desc">开启剪贴板监听后，捕获的链接默认先进入待扫货列表，不再立即分析/下载；按全局快捷键或“立即扫货”一次提交最多 20 个 URL（批量解析 → 主视频过滤 → 自动下载），提交后清空已消费项、超出部分留待下次。扫货是显式提交：即使关闭“自动下载”，命中唯一主视频后也会自动选择并开始下载。</div>
+      <div class="form-grid">
+        ${checkField('pendingListEnabled', '剪贴板链接先进入待扫货列表', '关闭后恢复旧行为：剪贴板捕获的链接立即加入任务并分析')}
+        ${checkField('scoopHotkeyEnabled', '启用全局扫货快捷键', '窗口聚焦、失焦或隐藏到托盘时均可触发；空列表/每次扫货都有可见反馈')}
+        <div class="field"><label for="set-scoopHotkey">扫货快捷键</label><input id="set-scoopHotkey" data-setting="scoopHotkey" type="text" spellcheck="false" placeholder="${esc(DEFAULT_SCOOP_HOTKEY)}" value="${esc(set.scoopHotkey)}" autocapitalize="off">
+          <span class="field-hint">默认 ${esc(DEFAULT_SCOOP_HOTKEY)}（避开 XDownload 默认的 Ctrl+Alt+D）；示例：CommandOrControl+Alt+S、F9。留空或取消勾选即禁用。</span>
+        </div>
+        ${checkField('showAllMedia', '显示全部媒体（含被过滤项）', '在任务中展开被主媒体过滤的广告/推荐/无关音频候选并允许手动选择；默认只显示主媒体')}
+        <div class="field wide"><label>快捷键状态</label><span id="hotkey-status" class="field-hint${s.scoopHotkey.enabled && !s.scoopHotkey.registered ? ' warn' : ''}">${esc(hotkeyStatusText(s))}</span></div>
+      </div>
+    </section>
+
+    <section class="section">
       <h2>剪贴板与批量</h2>
-      <div class="section-desc">默认关闭监听；首次开启必须同意。只处理包含 http(s) 链接且不超过 100KB 的文本；相同链接再次复制会通过剪贴板序列号重新触发。批量 URL 不弹确认框，单批最多 20 个链接（超出自动截断并提示）。</div>
+      <div class="section-desc">默认关闭监听；首次开启必须同意。只处理包含 http(s) 链接且不超过 100KB 的文本；相同链接再次复制会通过剪贴板序列号重新触发。批量 URL 不弹确认框，单批最多 20 个链接（超出自动截断并提示；待扫货列表本身最多保留 500 项，扫货每次最多消费 20 项）。</div>
       <div class="form-grid">
         ${checkField('clipboardConsent', '同意监听剪贴板', '仅本机读取剪贴板文本；不读取系统浏览器 Cookie，不上传任何数据')}
         <label class="check-field" for="set-clipboardEnabled"><input id="set-clipboardEnabled" data-setting="clipboardEnabled" type="checkbox" ${set.clipboardEnabled ? 'checked' : ''} ${consentChecked ? '' : 'disabled'}><span class="check-text"><span>开启剪贴板监听</span><span class="check-hint">开启时记录当前剪贴板为基线，不会处理开启前的内容</span></span></label>
@@ -491,6 +596,11 @@ function switchTab(next: Tab): void {
 function onSnapshot(s: AppSnapshot): void {
   snapshot = s;
   renderStatus(s);
+  renderPending(s);
+  if (s.lastScoop && s.lastScoop.at !== lastScoopAt) {
+    lastScoopAt = s.lastScoop.at;
+    if (s.lastScoop.message) toast(s.lastScoop.message, s.lastScoop.ok ? 'info' : 'error');
+  }
   const activeCount = s.jobs.filter((j) => !['completed', 'failed', 'canceled'].includes(j.state)).length;
   $('tab-jobs-count').textContent = activeCount > 0 ? String(activeCount) : '';
   $('tab-history-count').textContent = s.history.length > 0 ? String(s.history.length) : '';
@@ -498,6 +608,12 @@ function onSnapshot(s: AppSnapshot): void {
   else if (tab === 'history') renderHistory(s);
   else if (tab === 'logs') renderLogs(s);
   else if (tab === 'settings') {
+    renderSettings(s, false);
+    const hkStatus = document.getElementById('hotkey-status');
+    if (hkStatus) {
+      hkStatus.textContent = hotkeyStatusText(s);
+      hkStatus.className = `field-hint${s.scoopHotkey.enabled && !s.scoopHotkey.registered ? ' warn' : ''}`;
+    }
     const list = document.getElementById('login-list');
     if (list) list.innerHTML = loginListHtml(s);
   }
@@ -525,6 +641,26 @@ async function doIngest(): Promise<void> {
   }
 }
 
+async function doPendingAdd(): Promise<void> {
+  const ta = $<HTMLTextAreaElement>('url-input');
+  const text = ta.value;
+  if (!text.trim()) {
+    setIngestMsg('请先粘贴链接或包含链接的文本', 'err');
+    return;
+  }
+  const count = (text.match(/https?:\/\//gi) ?? []).length;
+  const source: PendingSource = count > 1 ? 'batch' : 'manual';
+  try {
+    const res = await api.addPending({ text, source });
+    const parts = [res.message];
+    if (res.rejected.length > 0) parts.push(`被忽略：${res.rejected.map((r) => `${r.url}（${r.reason}）`).join('；')}`);
+    setIngestMsg(parts.join(' · '), res.ok ? (res.rejected.length > 0 ? '' : 'ok') : 'err');
+    if (res.ok) ta.value = '';
+  } catch (err) {
+    setIngestMsg(`加入待扫货失败：${err instanceof Error ? err.message : String(err)}`, 'err');
+  }
+}
+
 async function doPasteIngest(): Promise<void> {
   try {
     const text = await api.getClipboardText();
@@ -533,6 +669,13 @@ async function doPasteIngest(): Promise<void> {
       return;
     }
     const count = (text.match(/https?:\/\//gi) ?? []).length;
+    if (snapshot?.settings.pendingListEnabled !== false) {
+      const res = await api.addPending({ text, source: count > 1 ? 'batch' : 'manual' });
+      const parts = [res.message];
+      if (res.rejected.length > 0) parts.push(`被忽略：${res.rejected.map((r) => `${r.url}（${r.reason}）`).join('；')}`);
+      setIngestMsg(parts.join(' · '), res.ok ? (res.rejected.length > 0 ? '' : 'ok') : 'err');
+      return;
+    }
     const source: JobSource = count > 1 ? 'batch' : 'manual';
     const res = await api.ingest({ text, source });
     const parts = [res.message];
@@ -540,6 +683,18 @@ async function doPasteIngest(): Promise<void> {
     setIngestMsg(parts.join(' · '), res.ok ? '' : 'err');
   } catch (err) {
     setIngestMsg(`读取剪贴板失败：${err instanceof Error ? err.message : String(err)}`, 'err');
+  }
+}
+
+async function doScoop(): Promise<void> {
+  try {
+    const res = await api.scoopPending();
+    setIngestMsg(res.message, res.ok ? 'ok' : 'err');
+    toast(res.message, res.ok ? 'info' : 'error');
+  } catch (err) {
+    const message = `扫货失败：${err instanceof Error ? err.message : String(err)}`;
+    setIngestMsg(message, 'err');
+    toast(message, 'error');
   }
 }
 
@@ -556,9 +711,32 @@ async function handleAction(action: string, el: HTMLElement): Promise<void> {
     case 'ingest':
       await doIngest();
       return;
+    case 'pending-add':
+      await doPendingAdd();
+      return;
     case 'paste-ingest':
       await doPasteIngest();
       return;
+    case 'pending-scoop':
+      await doScoop();
+      return;
+    case 'pending-clear':
+      if ((snapshot?.pendingCount ?? 1) === 0) {
+        toast('待扫货列表已经为空', 'info');
+        return;
+      }
+      if (window.confirm(`确定清空待扫货列表吗？（${snapshot?.pendingCount ?? 0} 个链接）`)) await run(api.clearPending(), false);
+      return;
+    case 'pending-remove':
+      await run(api.removePending(el.dataset.id ?? ''), false);
+      return;
+    case 'toggle-show-all': {
+      const next = !(snapshot?.settings.showAllMedia === true);
+      await run(api.updateSettings({ showAllMedia: next }), true);
+      if (snapshot) onSnapshot(snapshot);
+      toast(next ? '已显示全部媒体（含被过滤的广告/推荐/无关音频候选）' : '已收起被过滤的非主媒体', 'info');
+      return;
+    }
     case 'job-cancel':
       await run(api.cancelJob(jobId ?? ''));
       return;

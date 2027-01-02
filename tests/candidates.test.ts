@@ -186,6 +186,127 @@ describe('decide', () => {
   });
 });
 
+describe('MP4-first download policy (default containerPreference=mp4)', () => {
+  it('picks the highest MP4 variant even when a higher-resolution WebM exists', () => {
+    const c = candidate('c1', [
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm', vcodec: 'vp9', tbrKbps: 4000 }),
+      variant('mp4-720', { height: 720, ext: 'mp4', container: 'mp4', vcodec: 'avc1', tbrKbps: 2500 }),
+    ]);
+    const sel = selectVariant(c, 'max');
+    expect(sel?.variant.id).toBe('mp4-720');
+    expect(sel?.variant.container).toBe('mp4');
+    expect(sel?.note ?? '').not.toContain('没有可用的 MP4 变体');
+  });
+
+  it('picks the best MP4 within the 1080p cap over a 1080p WebM (only MP4 variants are considered)', () => {
+    const c = candidate('c1', [
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm', vcodec: 'vp9' }),
+      variant('mp4-720', { height: 720, ext: 'mp4', container: 'mp4', vcodec: 'avc1' }),
+    ]);
+    const sel = selectVariant(c, '1080p');
+    expect(sel?.variant.id).toBe('mp4-720');
+    expect(sel?.onlyHigher).toBeFalsy();
+  });
+
+  it('does not select a higher WebM when the cap rules it out and an MP4 exists under the cap', () => {
+    const c = candidate('c1', [
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm' }),
+      variant('mp4-720', { height: 720, ext: 'mp4', container: 'mp4' }),
+    ]);
+    const sel = selectVariant(c, '720p');
+    expect(sel?.variant.id).toBe('mp4-720');
+    expect(sel?.onlyHigher).toBeFalsy();
+  });
+
+  it('falls back to the best available format with a note when no MP4 variant exists', () => {
+    const c = candidate('c1', [
+      variant('webm-2160', { height: 2160, ext: 'webm', container: 'webm', vcodec: 'av01', tbrKbps: 12000 }),
+      variant('mkv-1080', { height: 1080, ext: 'mkv', container: 'mkv', vcodec: 'avc1', tbrKbps: 5000 }),
+    ]);
+    const sel = selectVariant(c, 'max');
+    expect(sel?.variant.id).toBe('webm-2160');
+    expect(sel?.note ?? '').toContain('没有可用的 MP4 变体');
+    expect(sel?.note ?? '').toContain('回退');
+  });
+
+  it('still caps the fallback to the best within the cap when no MP4 is available', () => {
+    const c = candidate('c1', [
+      variant('webm-2160', { height: 2160, ext: 'webm', container: 'webm' }),
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm' }),
+      variant('webm-720', { height: 720, ext: 'webm', container: 'webm' }),
+    ]);
+    const sel = selectVariant(c, '1080p');
+    expect(sel?.variant.id).toBe('webm-1080');
+    expect(sel?.note ?? '').toContain('没有可用的 MP4 变体');
+  });
+
+  it('containerPreference=any keeps the legacy highest-resolution behavior', () => {
+    const c = candidate('c1', [
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm', tbrKbps: 4000 }),
+      variant('mp4-720', { height: 720, ext: 'mp4', container: 'mp4', tbrKbps: 2500 }),
+    ]);
+    const sel = selectVariant(c, 'max', 'any');
+    expect(sel?.variant.id).toBe('webm-1080');
+  });
+
+  it('recognises m4v/mp4 container variants as MP4 and keeps audio preset unchanged', () => {
+    const video = candidate('c1', [
+      variant('m4v-1080', { height: 1080, ext: 'm4v', container: 'm4v', vcodec: 'avc1' }),
+      variant('mkv-2160', { height: 2160, ext: 'mkv', container: 'mkv', vcodec: 'hevc' }),
+    ]);
+    expect(selectVariant(video, 'max')?.variant.id).toBe('m4v-1080');
+    const audio = candidate('c2', [
+      variant('webm-a', { kind: 'audio', audioOnly: true, ext: 'webm', container: 'webm', acodec: 'opus', tbrKbps: 160 }),
+      variant('m4a-a', { kind: 'audio', audioOnly: true, ext: 'm4a', container: 'mp4', acodec: 'aac', tbrKbps: 128 }),
+    ]);
+    // Audio preset is still the best audio-only stream (codec-independent); MP4 policy only
+    // applies to video container selection.
+    expect(selectVariant(audio, 'audio')?.variant.id).toBe('m4a-a');
+  });
+});
+
+describe('decide with main-media filtering', () => {
+  it('auto-selects the main candidate even when filtered non-main candidates exist', () => {
+    const main = candidate('main', [variant('v1080', { height: 1080 })], { main: true });
+    const ad = candidate('ad', [variant('v720', { height: 720 })], { main: false, filterReasons: ['ad-host'] });
+    const result = decide([ad, main], 'max');
+    expect(result.action).toBe('auto');
+    if (result.action === 'auto') expect(result.candidate.id).toBe('main');
+  });
+
+  it('uses containerPreference when auto-selecting (MP4 preferred over higher WebM)', () => {
+    const main = candidate('main', [
+      variant('webm-1080', { height: 1080, ext: 'webm', container: 'webm' }),
+      variant('mp4-720', { height: 720, ext: 'mp4', container: 'mp4' }),
+    ], { main: true });
+    const result = decide([main], 'max', { containerPreference: 'mp4' });
+    expect(result.action).toBe('auto');
+    if (result.action === 'auto') expect(result.selection.variant.id).toBe('mp4-720');
+    const anyResult = decide([main], 'max', { containerPreference: 'any' });
+    expect(anyResult.action).toBe('auto');
+    if (anyResult.action === 'auto') expect(anyResult.selection.variant.id).toBe('webm-1080');
+  });
+
+  it('stops at a choice with an explanatory reason when only filtered (ad/recommend/audio) candidates exist', () => {
+    const ad = candidate('ad', [variant('v720', { height: 720 })], { main: false, filterReasons: ['ad-host'] });
+    const result = decide([ad], 'max');
+    expect(result.action).toBe('choice');
+    if (result.action === 'choice') {
+      expect(result.candidates.map((c) => c.id)).toContain('ad');
+      expect(result.reason).toContain('已默认过滤');
+      expect(result.reason).toContain('显示全部媒体');
+    }
+  });
+
+  it('still asks for a choice when multiple main candidates remain', () => {
+    const a = candidate('a', [variant('v720', { height: 720 })], { main: true });
+    const b = candidate('b', [variant('v1080', { height: 1080 })], { main: true });
+    const result = decide([a, b], 'max');
+    expect(result.action).toBe('choice');
+    if (result.action === 'choice') expect(result.candidates).toHaveLength(2);
+  });
+});
+
 describe('variantLabel', () => {
   it('produces a readable label', () => {
     const label = variantLabel(variant('v1', { height: 1080, ext: 'mp4', vcodec: 'avc1', acodec: 'aac', tbrKbps: 4500 }));

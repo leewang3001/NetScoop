@@ -32,6 +32,10 @@ const api: NetScoopApi = {
   openDataDir: () => ipcRenderer.invoke(IPC.openDataDir),
   openBinDir: () => ipcRenderer.invoke(IPC.openBinDir),
   quitApp: () => ipcRenderer.invoke(IPC.quitApp),
+  addPending: (payload) => ipcRenderer.invoke(IPC.pendingAdd, payload),
+  removePending: (id) => ipcRenderer.invoke(IPC.pendingRemove, id),
+  clearPending: () => ipcRenderer.invoke(IPC.pendingClear),
+  scoopPending: () => ipcRenderer.invoke(IPC.scoop),
 };
 
 contextBridge.exposeInMainWorld('netscoop', api);

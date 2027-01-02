@@ -19,6 +19,15 @@ import { AppError, ERROR_HINTS, errorMessage, isCanceled, jobErrorFrom, toAppErr
 import { probeMedia, remuxToMp4, verifyMediaOrThrow } from '../core/ffmpeg';
 import { downloadHls } from '../core/hls';
 import { buildBaseName, cleanExtension, FileNameAllocator } from '../core/naming';
+import {
+  addPendingItems,
+  clearPendingItems,
+  MAX_PENDING_ITEMS,
+  normalizePendingItems,
+  pendingPersistItems,
+  removePendingItem,
+  takePendingBatch,
+} from '../core/pending';
 import { ConcurrencyLimiter } from '../core/queue';
 import { redactUrl } from '../core/redact';
 import { applySettingsPatch, defaultSettings, sanitizeSettings } from '../core/settings';
@@ -28,6 +37,7 @@ import {
   isTerminalState,
   normalizeLoadedJob,
   recoverJob,
+  redactPersistedUrl,
   stripJobForPersistence,
   trimHistory,
 } from '../core/state';
@@ -43,6 +53,11 @@ import type {
   JobSource,
   JobState,
   OperationResult,
+  PendingItem,
+  PendingSource,
+  ScoopFeedback,
+  ScoopHotkeyState,
+  ScoopResult,
   Settings,
   SettingsPatch,
   ToolStatus,
@@ -93,6 +108,8 @@ export interface ServiceOptions {
   browser?: BrowserHooks;
   getToolStatus: () => ToolStatus;
   getClipboardState: () => { active: boolean; watcher: 'clipwatch' | 'electron-poll' | 'off' };
+  /** Current global scoop-hotkey registration state (Electron layer); reported in snapshots. */
+  getScoopHotkeyState?: () => ScoopHotkeyState;
   onSettingsChanged?: (next: Settings, prev: Settings) => Promise<void> | void;
   onNotify?: (event: NotifyEvent) => void;
   homeDir?: string;
@@ -167,6 +184,8 @@ export class NetScoopService extends EventEmitter {
   private jobs: Job[] = [];
   private history: HistoryEntry[] = [];
   private loginSites: BrowserLoginState[] = [];
+  private pending: PendingItem[] = [];
+  private lastScoop: ScoopFeedback | undefined;
 
   private readonly store: JsonStore;
   private readonly logger: Logger;
@@ -253,6 +272,9 @@ export class NetScoopService extends EventEmitter {
       ? rawLogin.sites.filter((s): s is BrowserLoginState => !!s && typeof s.site === 'string')
       : [];
 
+    const rawPending = this.store.read<{ items?: unknown }>('pending.json');
+    this.pending = normalizePendingItems(rawPending?.items);
+
     if (this.opts.browser) {
       try {
         await this.refreshLoginSites();
@@ -304,10 +326,23 @@ export class NetScoopService extends EventEmitter {
       this.logger.error(`保存设置失败：${errorMessage(err)}`);
     }
     this.persistJobsAndHistory();
+    this.persistPending();
     try {
       this.store.write('login-sites.json', { schemaVersion: DATA_SCHEMA_VERSION, sites: this.loginSites });
     } catch (err) {
       this.logger.warn(`保存登录站点失败：${errorMessage(err)}`);
+    }
+  }
+
+  /** Write the pending scoop list; URLs are redacted so secrets never reach disk. */
+  private persistPending(): void {
+    try {
+      this.store.write('pending.json', {
+        schemaVersion: DATA_SCHEMA_VERSION,
+        items: pendingPersistItems(this.pending),
+      });
+    } catch (err) {
+      this.logger.error(`保存待扫货列表失败：${errorMessage(err)}`);
     }
   }
 
@@ -368,6 +403,16 @@ export class NetScoopService extends EventEmitter {
       clipboardActive: clip.active,
       clipboardWatcher: clip.watcher,
       queuedCount: this.jobs.filter((j) => j.state === 'queued').length,
+      pending: this.pending.map((p) => ({
+        ...p,
+        url: redactPersistedUrl(p.url),
+        normalizedUrl: redactPersistedUrl(p.normalizedUrl),
+      })),
+      pendingCount: this.pending.length,
+      scoopHotkey: this.opts.getScoopHotkeyState
+        ? this.opts.getScoopHotkeyState()
+        : { accelerator: this.settings.scoopHotkey, enabled: this.settings.scoopHotkeyEnabled, registered: false },
+      lastScoop: this.lastScoop ? { ...this.lastScoop } : undefined,
     };
   }
 
@@ -568,6 +613,202 @@ export class NetScoopService extends EventEmitter {
     return { ok: jobIds.length > 0, message, accepted: jobIds.length, rejected, truncated: extracted.truncated, jobIds };
   }
 
+  // ------------------------------------------------------------------ pending "scoop" list
+
+  /**
+   * Append URLs to the pending scoop list (no analysis/download yet). De-duplicates within the
+   * batch and against the list, validates URLs (SSRF guard) and keeps them until a scoop.
+   */
+  async addPendingUrls(
+    text: string,
+    source: PendingSource,
+    options: { fromClipboardSeq?: number } = {},
+  ): Promise<IngestResult> {
+    const now = this.now();
+    const maxUrls = MAX_PENDING_ITEMS;
+    let extracted: { entries: Array<{ url: string; normalized: string }>; truncated: number };
+    try {
+      extracted = extractUrls(text ?? '', maxUrls);
+    } catch (err) {
+      return { ok: false, message: `无法解析输入：${errorMessage(err)}`, accepted: 0, rejected: [], truncated: 0, jobIds: [] };
+    }
+    if (extracted.entries.length === 0) {
+      return { ok: false, message: '没有找到可识别的 http(s) 链接', accepted: 0, rejected: [], truncated: 0, jobIds: [] };
+    }
+    const rejected: IngestResult['rejected'] = [];
+    const inputs: Array<{ url: string; normalizedUrl: string; source: PendingSource; fromClipboardSeq?: number }> = [];
+    const seen = new Set<string>();
+    for (const entry of extracted.entries) {
+      const normalized = entry.normalized || normalizeUrl(entry.url);
+      if (seen.has(normalized)) {
+        rejected.push({ url: redactUrl(entry.url), reason: '同一批中重复的链接，已去重' });
+        continue;
+      }
+      seen.add(normalized);
+      try {
+        await assertPublicHttpUrl(entry.url, { allowLoopback: this.opts.allowLoopback });
+      } catch (err) {
+        rejected.push({ url: redactUrl(entry.url), reason: errorMessage(err) });
+        continue;
+      }
+      inputs.push({
+        url: entry.url,
+        normalizedUrl: normalized,
+        source,
+        ...(options.fromClipboardSeq !== undefined ? { fromClipboardSeq: options.fromClipboardSeq } : {}),
+      });
+    }
+    const result = addPendingItems(this.pending, inputs, { now: () => now, idGen: () => randomUUID(), maxTotal: MAX_PENDING_ITEMS });
+    this.pending = result.items;
+    for (const r of result.rejected) rejected.push({ url: redactUrl(r.url), reason: r.reason });
+    this.persistPending();
+
+    const perBatch = Math.max(1, Math.min(20, this.settings.maxBatchUrls || 20));
+    const parts: string[] = [];
+    if (result.added > 0) parts.push(`已加入待扫货列表 ${result.added} 个（当前 ${this.pending.length} 个）`);
+    if (rejected.length > 0) {
+      const reasons = [...new Set(rejected.map((r) => r.reason))];
+      parts.push(
+        `${rejected.length} 个链接被忽略（${reasons.slice(0, 2).join('；')}${reasons.length > 2 ? ' 等' : ''}）`,
+      );
+    }
+    if (extracted.truncated > 0) parts.push(`超出待扫货列表上限 ${maxUrls} 个，已忽略 ${extracted.truncated} 个`);
+    if (this.pending.length > perBatch) {
+      parts.push(`列表中共有 ${this.pending.length} 个，扫货每次最多提交 ${perBatch} 个，其余留待下次`);
+    }
+    const message = parts.join('；') || '没有新增待扫货链接';
+    if (result.added > 0) {
+      this.logger.info(
+        `待扫货（${source}）：新增 ${result.added} 个，忽略 ${rejected.length} 个${extracted.truncated ? `，超限 ${extracted.truncated} 个` : ''}（当前 ${this.pending.length} 个）`,
+      );
+    } else {
+      this.logger.warn(`待扫货（${source}）：未新增（忽略 ${rejected.length} 个）${extracted.truncated ? `，超限 ${extracted.truncated} 个` : ''}`);
+    }
+    this.touch(true);
+    return { ok: result.added > 0, message, accepted: result.added, rejected, truncated: extracted.truncated, jobIds: [] };
+  }
+
+  removePending(id: string): OperationResult {
+    const before = this.pending.length;
+    this.pending = removePendingItem(this.pending, id);
+    if (this.pending.length === before) return { ok: false, message: '待扫货项不存在或已处理' };
+    this.persistPending();
+    this.logger.info(`待扫货：移除 1 个（剩余 ${this.pending.length} 个）`);
+    this.touch(true);
+    return { ok: true, message: `已移除待扫货项（剩余 ${this.pending.length} 个）` };
+  }
+
+  clearPending(): OperationResult {
+    const n = this.pending.length;
+    if (n === 0) return { ok: false, message: '待扫货列表已为空' };
+    this.pending = clearPendingItems();
+    this.persistPending();
+    this.logger.info(`待扫货：已清空 ${n} 个`);
+    this.touch(true);
+    return { ok: true, message: `已清空待扫货列表（${n} 个）` };
+  }
+
+  /**
+   * Exclusive "scoop" submit: take up to 20 pending URLs, create + start jobs (analysis, main
+   * media filtering, download). Consumed items leave the list; unconsumed/over-limit stay for
+   * the next scoop. Explicit scoop auto-downloads the chosen main candidate even when
+   * autoDownload is off; multi-candidate/login states still stop per the state machine.
+   * One bad item never blocks the others and this never throws.
+   */
+  async scoopPending(): Promise<ScoopResult> {
+    const now = this.now();
+    const empty = { submitted: 0, remaining: this.pending.length, jobIds: [] as string[], rejected: [] as Array<{ url: string; reason: string }> };
+    if (this.closing) {
+      const message = '应用正在退出，未执行扫货';
+      return { ok: false, message, ...empty };
+    }
+    if (this.pending.length === 0) {
+      const message = '待扫货列表为空：请先复制链接，或使用“加入待扫货”';
+      this.lastScoop = { at: now, ok: false, message };
+      this.logger.info(`扫货：${message}`);
+      this.touch(true);
+      return { ok: false, message, ...empty };
+    }
+    const limit = Math.max(1, Math.min(20, this.settings.maxBatchUrls || 20));
+    const { batch, remaining } = takePendingBatch(this.pending, limit);
+    const rejected: Array<{ url: string; reason: string }> = [];
+    const jobIds: string[] = [];
+    const kept: PendingItem[] = [];
+    let activeCount = this.jobs.filter((j) => !isTerminalState(j.state)).length;
+    for (const item of batch) {
+      if (isRedactedUrl(item.url)) {
+        rejected.push({ url: redactUrl(item.url), reason: '链接含敏感参数，重启后已脱敏，请重新复制原始链接' });
+        continue;
+      }
+      let normalized: string;
+      try {
+        normalized = item.normalizedUrl || normalizeUrl(item.url);
+        await assertPublicHttpUrl(item.url, { allowLoopback: this.opts.allowLoopback });
+      } catch (err) {
+        rejected.push({ url: redactUrl(item.url), reason: errorMessage(err) });
+        continue;
+      }
+      const dupActive = this.jobs.find((j) => j.normalizedUrl === normalized && !isTerminalState(j.state));
+      if (dupActive) {
+        rejected.push({ url: redactUrl(item.url), reason: '相同链接已在任务列表中处理中，已忽略重复触发' });
+        kept.push(item);
+        continue;
+      }
+      if (activeCount >= this.settings.maxQueue) {
+        rejected.push({ url: redactUrl(item.url), reason: `任务队列已满（上限 ${this.settings.maxQueue} 个未完成任务）` });
+        kept.push(item);
+        continue;
+      }
+      const job: Job = {
+        id: randomUUID(),
+        generation: 0,
+        url: item.url,
+        normalizedUrl: normalized,
+        source: 'scoop',
+        scoop: true,
+        state: 'queued',
+        createdAt: now,
+        updatedAt: now,
+        site: siteFromUrl(item.url),
+        candidates: [],
+        fromClipboardSeq: item.fromClipboardSeq,
+      };
+      const duplicateWindowMs = this.settings.duplicateWindowMinutes * 60_000;
+      const recent = this.jobs.find(
+        (j) => j.normalizedUrl === normalized && j.state === 'completed' && now - j.updatedAt <= duplicateWindowMs,
+      );
+      if (recent) {
+        job.notice = `近期（${this.settings.duplicateWindowMinutes} 分钟内）已下载过同一链接，仍按要求重新处理（不弹确认框）`;
+      }
+      this.jobs.unshift(job);
+      activeCount += 1;
+      jobIds.push(job.id);
+      this.enqueueAnalysis(job.id);
+    }
+    this.pending = [...kept, ...remaining];
+    this.persistPending();
+
+    const parts: string[] = [];
+    if (jobIds.length > 0) parts.push(`扫货：已提交 ${jobIds.length} 个任务`);
+    else parts.push('扫货未提交任何任务');
+    if (rejected.length > 0) parts.push(`${rejected.length} 个未提交`);
+    if (this.pending.length > 0) parts.push(`待扫货列表剩余 ${this.pending.length} 个`);
+    let message = parts.join('；');
+    if (rejected.length > 0) {
+      message += `（${rejected[0].reason}${rejected.length > 1 ? ' 等' : ''}）`;
+    }
+    this.lastScoop = { at: now, ok: jobIds.length > 0, message };
+    if (jobIds.length > 0) {
+      this.logger.info(
+        `扫货：提交 ${jobIds.length} 个任务，待扫货剩余 ${this.pending.length} 个${rejected.length ? `，未提交 ${rejected.length} 个` : ''}`,
+      );
+    } else {
+      this.logger.warn(`扫货：未提交任务（${message}）`);
+    }
+    this.touch(true);
+    return { ok: jobIds.length > 0, message, submitted: jobIds.length, remaining: this.pending.length, jobIds, rejected };
+  }
+
   // ------------------------------------------------------------------ analysis scheduling
 
   private enqueueAnalysis(jobId: string): void {
@@ -645,6 +886,7 @@ export class NetScoopService extends EventEmitter {
     job.selectedVariantId = undefined;
     job.autoSelected = undefined;
     job.needsChoiceReason = undefined;
+    job.filteredCount = undefined;
     const cookieFiles: string[] = [];
     this.logger.info(`开始分析 ${redactUrl(job.url)}（任务 ${job.id.slice(0, 8)}）`);
     this.touch();
@@ -693,8 +935,11 @@ export class NetScoopService extends EventEmitter {
     job.browserUsed = result.browserUsed;
     job.candidates = result.candidates;
     job.progress = undefined;
+    job.filteredCount = result.filteredCount ?? 0;
 
-    const decision = decide(result.candidates, this.settings.qualityPreset);
+    const decision = decide(result.candidates, this.settings.qualityPreset, {
+      containerPreference: this.settings.containerPreference,
+    });
     if (decision.action === 'drm') {
       const signals = decision.signals.length > 0 ? decision.signals.join(', ') : '受保护媒体';
       this.failJob(
@@ -738,7 +983,9 @@ export class NetScoopService extends EventEmitter {
       this.logger.info(
         `分析命中：${candidateSourceLabel(decision.candidate.source)}，自动选择 ${variantLabel(decision.selection.variant)}`,
       );
-      if (this.settings.autoDownload) {
+      // An explicit scoop is a commit to download: even with autoDownload off, the chosen main
+      // video starts downloading. Multi-candidate/login states still stop and ask the user.
+      if (this.settings.autoDownload || job.scoop) {
         this.enqueueDownload(job.id);
       } else {
         job.notice = joinNotes(job.notice, '自动下载已关闭，请点击“开始下载”');
@@ -954,6 +1201,9 @@ export class NetScoopService extends EventEmitter {
         ok: false,
         message: `当前画质设置限制为最高 ${preset}，请选择不超过 ${preset} 的格式；如需更高清晰度请在设置中改为“最高可用”`,
       };
+    }
+    if (candidate.main === false) {
+      this.logger.info(`已手动选择被过滤的非主媒体（任务 ${job.id.slice(0, 8)}，${candidate.id}）`);
     }
     this.applySelection(job, candidate, variant.id, false, undefined);
     job.state = 'ready';
